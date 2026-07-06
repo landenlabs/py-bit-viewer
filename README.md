@@ -28,7 +28,7 @@ viewer renders decoded samples as a rainbow-palette PNG.
 
 ## Screenshots
 
-_(coming soon)_
+<img src="screens/main-1.png" alt="bit-viewer main window: hex dump, decoded samples, and image viewer" width="800">
 
 ---
 
