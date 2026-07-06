@@ -1,0 +1,172 @@
+<table border="0">
+  <tr>
+    <td>
+      <!-- VERSION -->v1.0<br>
+      <!-- DATE -->Jun-2026<br>
+      macOS &nbsp;|&nbsp; Windows &nbsp;|&nbsp; Linux<br>
+      <a href="https://landenlabs.com">Home</a>
+    </td>
+    <td>
+      <a href="https://landenlabs.com">
+        <img src="screens/landenlabs_400.webp" width="300" alt="LanDen Labs">
+      </a>
+    </td>
+  </tr>
+</table>
+
+# bit-viewer
+
+A Qt GUI hex viewer for binary data with a configurable bit-packing decode pane.
+The left pane shows a classic hex dump (offset + hex bytes + optional ASCII); the
+right pane decodes the same bytes as configurable bit-packed samples (continuous,
+grouped/padded, or native 8-bit), displayed as hex or decimal. An optional image
+viewer renders decoded samples as a rainbow-palette PNG.
+
+**By [LanDen Labs](https://github.com/landenlabs) (2026)**
+
+---
+
+## Screenshots
+
+_(coming soon)_
+
+---
+
+## Features
+
+- **Dual-pane layout.** Left pane: classic hex dump with offset gutter, alternating-column
+  coloring, and optional ASCII column. Right pane: decoded samples aligned to the same rows.
+- **Three decode modes.**
+  - `native` — one 8-bit sample per byte.
+  - `continuous` — samples packed back-to-back across byte boundaries (e.g. 9-bit).
+  - `grouped` — N samples per M-byte group; leftover bits are treated as padding.
+- **Configurable bit width (1–64 bits), bit order (MSB or LSB first), and signed/unsigned.**
+- **Cross-pane selection sync.** Click a hex byte to highlight the corresponding decoded
+  sample(s), and vice versa — exact bit-level mapping at all times.
+- **Image viewer.** Decode a W×H block of samples into a rainbow-palette PNG. Navigate
+  forward/backward through consecutive image chunks, auto-scale colors to min/max, and
+  save the result as a PNG file.
+- **Histogram.** Toggle to display a histogram of the decoded sample values (matplotlib
+  if installed, otherwise a dependency-free QPainter fallback).
+- **Headless mode.** `--dump N` prints the first N decoded samples to stdout without
+  opening the GUI.
+- **Self-test mode.** `--selftest` verifies the unpacker against known bit-pack encodings.
+- **PyQt5 / PyQt6 compatible.** Tries PyQt5 first, falls back to PyQt6 automatically.
+- **Standard CLI.** `--version`, `--help`, clean Ctrl-C handling, full traceback on error.
+
+---
+
+## Requirements
+
+- Python 3.9 or later
+- PyQt5 **or** PyQt6
+- matplotlib (optional — enables the histogram image view)
+
+```
+pip install PyQt5          # or PyQt6
+pip install matplotlib     # optional
+```
+
+---
+
+## Installation
+
+### Run from source
+
+```bash
+git clone https://github.com/landenlabs/bit-viewer.git
+cd bit-viewer
+python bit-viewer.py --help
+```
+
+### Build a standalone binary
+
+**macOS / Linux**
+
+```bash
+pyinstaller --onefile --name bit-viewer bit-viewer.py
+```
+
+**Windows**
+
+```powershell
+pyinstaller --onefile --name bit-viewer bit-viewer.py
+```
+
+Both commands use [PyInstaller](https://pyinstaller.org) to produce a self-contained executable.
+
+---
+
+## Usage
+
+### Open a file in the GUI
+
+```bash
+# Open directly
+python bit-viewer.py mybinary.bin
+
+# Start with 9-bit continuous MSB decode
+python bit-viewer.py --mode continuous --bits 9 mybinary.bin
+
+# Start with grouped decode: 2 samples per 3-byte group
+python bit-viewer.py --mode grouped --bits 9 --group-bytes 3 --samples-per-group 2 mybinary.bin
+
+# LSB-first, signed samples
+python bit-viewer.py --mode continuous --bits 9 --order lsb --signed mybinary.bin
+```
+
+### Headless sample dump
+
+```bash
+# Print the first 32 decoded samples
+python bit-viewer.py --dump 32 --mode continuous --bits 9 mybinary.bin
+```
+
+Sample output:
+
+```
+# mode=continuous bits=9 order=msb signed=False  bytes/row=18 samples/row=16  total=1024 bytes
+  #0      @0x0      255  0xFF
+  #1      @0x1      128  0x80
+  ...
+```
+
+### Self-test
+
+```bash
+python bit-viewer.py --selftest
+```
+
+### CLI flags
+
+| Flag | Purpose |
+| ---- | ------- |
+| `--mode` | `native` / `continuous` / `grouped` (prefix ok) |
+| `--bits` | Bit width per sample (default: 9) |
+| `--group-bytes` | Bytes per group in grouped mode (default: 3) |
+| `--samples-per-group` | Samples per group in grouped mode (default: 2) |
+| `--order` | `msb` or `lsb` bit order (default: msb) |
+| `--signed` | Treat samples as two's-complement signed |
+| `--bytes-per-row` | Target bytes/row in the hex pane (default: 16) |
+| `--dump N` | Headless: print first N decoded samples and exit |
+| `--selftest` | Run unpacker self-tests and exit |
+| `--version` | Print version and exit |
+| `--help` | Show full usage and examples |
+
+---
+
+## Project structure
+
+```
+bit-viewer/
+├── bit-viewer.py       # Main script (single-file GUI + CLI)
+├── README.md
+├── LICENSE
+└── screens/            # Images used in this README
+```
+
+---
+
+## License
+
+Apache 2.0 © [LanDen Labs](https://github.com/landenlabs) 2026
