@@ -18,6 +18,9 @@ import os
 import math
 import argparse
 import traceback
+from datetime import datetime
+
+from version import __version__
 
 _QT_EXEC = "exec_"   # overridden to "exec" for PyQt6 below
 
@@ -67,7 +70,18 @@ except ImportError:
         sys.exit(1)
 
 
-VERSION = "v1.0 (Jun-2026)"
+VERSION = "v%s" % __version__
+
+
+def _build_date():
+    """Release/build date, derived from version.py's mtime — set-version.bash
+    rewrites version.py on every release, so this tracks the last publish."""
+    target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "version.py")
+    try:
+        return datetime.fromtimestamp(os.path.getmtime(target)).strftime("%d-%b-%Y")
+    except OSError:
+        return "unknown"
+
 
 # Colors (theme-independent so it looks the same regardless of system palette)
 C_BG        = QColor(253, 253, 250)
@@ -499,6 +513,21 @@ class HexView(QAbstractScrollArea):
             sb1 = (bit_off + W - 1) // 8
             if sb0 <= local_byte <= sb1:
                 self.sel_samples.add(row * self.samples_per_row + j)
+
+    def goto_offset(self, gi):
+        """Select byte `gi` and scroll it into view if not already visible.
+        Used to keep the hex view in sync with e.g. the image dialog."""
+        if not self.data:
+            return
+        gi = max(0, min(int(gi), len(self.data) - 1))
+        self._select_byte(gi)
+        row = gi // self.bytes_per_row
+        vbar = self.verticalScrollBar()
+        vis = self._visible_rows()
+        if row < vbar.value() or row >= vbar.value() + vis:
+            vbar.setValue(max(0, row - vis // 2))
+        self.viewport().update()
+        self.selectionChanged.emit()
 
     def selection_info(self):
         """Human-readable status string for the current selection."""
@@ -944,6 +973,7 @@ class ImageDialog(QDialog):
             return
         self.set_offset(self._last_end)
         self.draw()
+        self._sync_hex_view()
 
     def draw_prev(self):
         """Step the offset back by one image's span and draw the block before."""
@@ -956,6 +986,13 @@ class ImageDialog(QDialog):
         span = max(1, self._last_end - self._last_start)
         self.set_offset(max(0, self._last_start - span))
         self.draw()
+        self._sync_hex_view()
+
+    def _sync_hex_view(self):
+        """When 'Single Viewer' is on, keep the main hex view's scroll and
+        selection following the offset used to draw the current image."""
+        if self.single_cb.isChecked() and self._last_start is not None:
+            self.view.goto_offset(self._last_start)
 
     def save_png(self):
         if self._img is None:
@@ -1008,6 +1045,7 @@ class AboutDialog(QDialog):
         form.setSpacing(5)
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         form.addRow(bold("Author:"), QLabel("Dennis Lang"))
+        form.addRow(bold("Built:"), QLabel(_build_date()))
         form.addRow(QLabel(""), QLabel("Created by LanDen Labs (2026)"))
 
         link = QLabel('<a href="https://landenlabs.com">https://landenlabs.com</a>')

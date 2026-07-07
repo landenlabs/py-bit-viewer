@@ -1,8 +1,8 @@
 <table border="0">
   <tr>
     <td>
-      <!-- VERSION -->v1.0<br>
-      <!-- DATE -->Jun-2026<br>
+      <!-- VERSION -->v1.0.0<br>
+      <!-- DATE -->07-Jul-2026<br>
       macOS &nbsp;|&nbsp; Windows &nbsp;|&nbsp; Linux<br>
       <a href="https://landenlabs.com">Home</a>
     </td>
@@ -95,6 +95,9 @@ pyinstaller --onefile --name bit-viewer bit-viewer.py
 
 Both commands use [PyInstaller](https://pyinstaller.org) to produce a self-contained executable.
 
+Pushing a `v*` tag (e.g. `v1.0.0`) triggers `.github/workflows/build.yml`, which builds
+macOS and Windows binaries and publishes them to a GitHub Release automatically.
+
 ---
 
 ## Usage
@@ -159,11 +162,31 @@ python bit-viewer.py --selftest
 
 ```
 bit-viewer/
-├── bit-viewer.py       # Main script (single-file GUI + CLI)
+├── bit-viewer.py               # Main script (single-file GUI + CLI)
+├── version.py                  # Version string (__version__)
+├── VERSION                     # Bare X.Y.Z, mirrors version.py
+├── set-version.bash            # Bump version, commit, tag, push
+├── requirements.txt
 ├── README.md
 ├── LICENSE
-└── screens/            # Images used in this README
+├── screens/                    # Images used in this README
+└── .github/workflows/build.yml # Tag-triggered build + GitHub Release
 ```
+
+---
+
+## Releasing
+
+Versions are bumped with `set-version.bash`, run from the repo root:
+
+```bash
+./set-version.bash -version 1.0.1 -message "Fix grouped-mode padding"
+```
+
+This updates `VERSION`, `version.py` (`__version__`), and the `<!-- VERSION -->` /
+`<!-- DATE -->` markers in this README, then commits, tags (`v1.0.1`), and pushes —
+which triggers the release build above. The in-app "Built" date (About dialog) is
+derived from `version.py`'s file timestamp, so it tracks the last version bump.
 
 ---
 
