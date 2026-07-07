@@ -53,8 +53,12 @@ viewer renders decoded samples as a rainbow-palette PNG.
   - `continuous` — samples packed back-to-back across byte boundaries (e.g. 9-bit).
   - `grouped` — N samples per M-byte group; leftover bits are treated as padding.
 - **Configurable bit width (1–64 bits), bit order (MSB or LSB first), and signed/unsigned.**
-- **Cross-pane selection sync.** Click a hex byte to highlight the corresponding decoded
-  sample(s), and vice versa — exact bit-level mapping at all times.
+- **Cross-pane selection sync.** Click, or click-and-drag to select a range, in the hex,
+  ASCII, or decoded pane to highlight the same bytes/samples across all three — exact
+  bit-level mapping at all times. Press `Ctrl+C` (or right-click → Copy) to copy the
+  selection as offset/length/bit-width plus hex, ASCII, and decoded-value rows.
+- **Light / dark theme.** Toggle button (◑) on the toolbar switches the whole app —
+  toolbar, dialogs, and the hex/ascii/decode pane — between light and dark.
 - **Image viewer.** Decode a W×H block of samples into a rainbow-palette PNG. Navigate
   forward/backward through consecutive image chunks, auto-scale colors to min/max, and
   save the result as a PNG file.
