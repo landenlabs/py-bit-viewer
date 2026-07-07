@@ -14,6 +14,8 @@
   </tr>
 </table>
 
+<img src="icon.png" width="72" align="left" alt="bit-viewer icon">
+
 # bit-viewer
 
 A Qt GUI hex viewer for binary data with a configurable bit-packing decode pane.
@@ -28,7 +30,17 @@ viewer renders decoded samples as a rainbow-palette PNG.
 
 ## Screenshots
 
-<img src="screens/main-1.png" alt="bit-viewer main window: hex dump, decoded samples, and image viewer" width="800">
+**Command line help**
+
+<img src="screens/command-line.png" alt="bit-viewer --help output" width="800">
+
+**Main viewer with 2D histogram image**
+
+<img src="screens/main-histogram.png" alt="bit-viewer main window with a 2D histogram image of decoded samples" width="800">
+
+**Main viewer with 2D color image**
+
+<img src="screens/main-image.png" alt="bit-viewer main window with a 2D rainbow-palette color image of decoded samples" width="800">
 
 ---
 
@@ -51,6 +63,9 @@ viewer renders decoded samples as a rainbow-palette PNG.
 - **Headless mode.** `--dump N` prints the first N decoded samples to stdout without
   opening the GUI.
 - **Self-test mode.** `--selftest` verifies the unpacker against known bit-pack encodings.
+- **App icon.** `icon.png` shows in the window title bar, the macOS Dock / Windows taskbar
+  while running, and the About dialog. Release builds bake it into the binary itself
+  (`icon.icns` on macOS, `icon.ico` on Windows).
 - **PyQt5 / PyQt6 compatible.** Tries PyQt5 first, falls back to PyQt6 automatically.
 - **Standard CLI.** `--version`, `--help`, clean Ctrl-C handling, full traceback on error.
 
@@ -166,6 +181,9 @@ bit-viewer/
 ├── version.py                  # Version string (__version__)
 ├── VERSION                     # Bare X.Y.Z, mirrors version.py
 ├── set-version.bash            # Bump version, commit, tag, push
+├── icon.png                    # App icon: title bar, Dock/taskbar, About dialog, README
+├── icon.icns                   # App icon baked into the macOS release build
+├── icon.ico                    # App icon baked into the Windows release build
 ├── requirements.txt
 ├── README.md
 ├── LICENSE

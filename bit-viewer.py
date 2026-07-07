@@ -29,12 +29,12 @@ try:
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QLabel, QPushButton, QSpinBox, QComboBox, QCheckBox, QFileDialog,
         QAbstractScrollArea, QSizePolicy, QFrame, QDialog, QLineEdit,
-        QScrollArea, QFormLayout, QToolTip,
+        QScrollArea, QFormLayout, QToolTip, QToolButton, QMenu,
     )
     from PyQt5.QtCore import Qt, pyqtSignal, QRect
     from PyQt5.QtGui import (
         QFont, QFontMetrics, QPainter, QColor, QPen, QImage, QPixmap,
-        QIntValidator, QCursor,
+        QIntValidator, QCursor, QIcon, QKeySequence,
     )
 except ImportError:
     try:
@@ -42,12 +42,12 @@ except ImportError:
             QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
             QLabel, QPushButton, QSpinBox, QComboBox, QCheckBox, QFileDialog,
             QAbstractScrollArea, QSizePolicy, QFrame, QDialog, QLineEdit,
-            QScrollArea, QFormLayout, QToolTip,
+            QScrollArea, QFormLayout, QToolTip, QToolButton, QMenu,
         )
         from PyQt6.QtCore import Qt, pyqtSignal, QRect
         from PyQt6.QtGui import (
             QFont, QFontMetrics, QPainter, QColor, QPen, QImage, QPixmap,
-            QIntValidator, QCursor,
+            QIntValidator, QCursor, QIcon, QKeySequence,
         )
         # PyQt6 renamed enums — wire compat aliases onto the Qt/class objects
         Qt.AlignLeft            = Qt.AlignmentFlag.AlignLeft
@@ -55,6 +55,7 @@ except ImportError:
         Qt.AlignVCenter         = Qt.AlignmentFlag.AlignVCenter
         Qt.AlignCenter          = Qt.AlignmentFlag.AlignCenter
         Qt.LeftButton           = Qt.MouseButton.LeftButton
+        Qt.StrongFocus          = Qt.FocusPolicy.StrongFocus
         Qt.ScrollBarAsNeeded    = Qt.ScrollBarPolicy.ScrollBarAsNeeded
         Qt.ScrollBarAlwaysOff   = Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         Qt.KeepAspectRatio      = Qt.AspectRatioMode.KeepAspectRatio
@@ -64,6 +65,7 @@ except ImportError:
         QFrame.VLine            = QFrame.Shape.VLine
         QImage.Format_Indexed8  = QImage.Format.Format_Indexed8
         QImage.Format_RGBA8888  = QImage.Format.Format_RGBA8888
+        QKeySequence.Copy       = QKeySequence.StandardKey.Copy
         _QT_EXEC = "exec"
     except ImportError:
         print("Error: PyQt5 or PyQt6 required.  Install: pip install PyQt5", file=sys.stderr)
@@ -81,6 +83,19 @@ def _build_date():
         return datetime.fromtimestamp(os.path.getmtime(target)).strftime("%d-%b-%Y")
     except OSError:
         return "unknown"
+
+
+def resource_path(name):
+    """Locate a bundled resource (e.g. icon.png) both when run from source
+    and when frozen by PyInstaller, which unpacks --add-data into _MEIPASS."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def app_icon():
+    """QIcon for icon.png, or a null QIcon if the resource is missing."""
+    path = resource_path("icon.png")
+    return QIcon(path) if os.path.isfile(path) else QIcon()
 
 
 # Colors (theme-independent so it looks the same regardless of system palette)
@@ -291,7 +306,9 @@ class HexView(QAbstractScrollArea):
         self.sel_byte = None             # global byte index, or None
         self.sel_samples = set()         # global sample indices to highlight
         self.sel_bytes = set()           # global byte indices to highlight
+        self._drag_anchor = None         # (lo, hi) byte range where a drag started
 
+        self.setFocusPolicy(Qt.StrongFocus)
         f = QFont("Menlo")
         f.setStyleHint(QFont.StyleHint.TypeWriter if _QT_EXEC == "exec"
                        else QFont.TypeWriter)
@@ -310,6 +327,7 @@ class HexView(QAbstractScrollArea):
         self.sel_byte = None
         self.sel_bytes.clear()
         self.sel_samples.clear()
+        self._drag_anchor = None
         self._recompute()
         self.selectionChanged.emit()
 
@@ -407,13 +425,16 @@ class HexView(QAbstractScrollArea):
             p.drawText(xoff + self.x_off, y + self.ascent,
                        "%0*X:" % (self.off_chars, base))
 
-            # selection backgrounds for bytes
+            # selection backgrounds for bytes (hex column + ascii column)
             for i in range(len(chunk)):
                 gi = base + i
                 if gi in self.sel_bytes:
                     bx = xoff + self._byte_x(i)
                     p.fillRect(QRect(bx - self.ch // 4, y,
                                      int(2.5 * self.ch), self.line_h), C_SEL_BYTE)
+                    if self.show_ascii:
+                        ax = xoff + self.x_ascii + i * self.ch
+                        p.fillRect(QRect(ax, y, self.ch, self.line_h), C_SEL_BYTE)
 
             # hex bytes + ascii
             for i, b in enumerate(chunk):
@@ -451,26 +472,32 @@ class HexView(QAbstractScrollArea):
     def mousePressEvent(self, ev):
         if ev.button() != Qt.LeftButton:
             return
+        self.setFocus()
         pos = ev.position() if hasattr(ev, "position") else ev.pos()
-        x = int(pos.x()) + self.horizontalScrollBar().value()
-        y = int(pos.y())
-        row = self.verticalScrollBar().value() + y // self.line_h
-        if row < 0 or row >= self.total_rows:
+        rng = self._byte_range_at(pos)
+        if rng is None:
             return
-        base = row * self.bytes_per_row
-
-        # which region?
-        if x >= self.x_dec:
-            self._select_sample_at(row, x)
-        elif self.show_ascii and self.x_ascii <= x < self.x_dec:
-            i = (x - self.x_ascii) // self.ch
-            self._select_byte(base + i)
-        elif x >= self.x_hex:
-            i = self._hex_col_at(x)
-            if i is not None:
-                self._select_byte(base + i)
+        self._drag_anchor = rng
+        self._select_byte_range(*rng)
         self.viewport().update()
         self.selectionChanged.emit()
+
+    def mouseMoveEvent(self, ev):
+        if self._drag_anchor is None or not (ev.buttons() & Qt.LeftButton):
+            return
+        pos = ev.position() if hasattr(ev, "position") else ev.pos()
+        rng = self._byte_range_at(pos)
+        if rng is None:
+            return
+        lo = min(self._drag_anchor[0], rng[0])
+        hi = max(self._drag_anchor[1], rng[1])
+        self._select_byte_range(lo, hi)
+        self.viewport().update()
+        self.selectionChanged.emit()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.LeftButton:
+            self._drag_anchor = None
 
     def _hex_col_at(self, x):
         for i in range(self.bytes_per_row):
@@ -479,40 +506,72 @@ class HexView(QAbstractScrollArea):
                 return i
         return None
 
-    def _select_sample_at(self, row, x):
-        j = (x - self.x_dec) // self.dec_field_w
-        if j < 0 or j >= self.samples_per_row:
+    def _byte_range_at(self, pos):
+        """Map a viewport point to an inclusive (lo, hi) byte range: a single
+        byte in the hex/ascii columns, or the byte span of the decoded
+        sample under the point. Shared by click and drag selection; a point
+        that strays past a column's edge clamps to that column's nearest
+        byte rather than missing, so drags stay smooth."""
+        if not self.data:
+            return None
+        x = int(pos.x()) + self.horizontalScrollBar().value()
+        y = int(pos.y())
+        row = self.verticalScrollBar().value() + y // self.line_h
+        row = max(0, min(row, self.total_rows - 1))
+        base = row * self.bytes_per_row
+        row_len = min(self.bytes_per_row, len(self.data) - base)
+        if row_len <= 0:
+            return None
+
+        if x >= self.x_dec:
+            samples = self.unpacker.decode_row(self.data, base, self.bytes_per_row)
+            if not samples:
+                return None
+            j = max(0, min(int((x - self.x_dec) // self.dec_field_w), len(samples) - 1))
+            bit_off, _ = samples[j]
+            W = self.unpacker.bit_width
+            b0 = base + bit_off // 8
+            b1 = base + (bit_off + W - 1) // 8
+            return (b0, min(b1, base + row_len - 1))
+
+        if self.show_ascii and x >= self.x_ascii:
+            i = max(0, min(int((x - self.x_ascii) // self.ch), row_len - 1))
+            return (base + i, base + i)
+
+        if x >= self.x_hex:
+            i = self._hex_col_at(x)
+            if i is None:
+                i = 0 if x < self._byte_x(0) else row_len - 1
+            i = max(0, min(i, row_len - 1))
+            return (base + i, base + i)
+
+        return None
+
+    def _select_byte_range(self, lo, hi):
+        """Select the contiguous bytes [lo, hi] and every decoded sample
+        that overlaps any byte in the range, across all rows it spans."""
+        if not self.data:
             return
-        gj = row * self.samples_per_row + j
-        samples = self.unpacker.decode_row(
-            self.data, row * self.bytes_per_row, self.bytes_per_row)
-        if j >= len(samples):
-            return
-        bit_off, _ = samples[j]
+        lo = max(0, min(int(lo), len(self.data) - 1))
+        hi = max(0, min(int(hi), len(self.data) - 1))
+        if lo > hi:
+            lo, hi = hi, lo
+        self.sel_byte = lo
+        self.sel_bytes = set(range(lo, hi + 1))
+        self.sel_samples = set()
+        bpr = self.bytes_per_row
         W = self.unpacker.bit_width
-        b0 = (row * self.bytes_per_row) + bit_off // 8
-        b1 = (row * self.bytes_per_row) + (bit_off + W - 1) // 8
-        self.sel_byte = b0
-        self.sel_samples = {gj}
-        self.sel_bytes = set(range(b0, b1 + 1))
+        for row in range(lo // bpr, hi // bpr + 1):
+            base = row * bpr
+            samples = self.unpacker.decode_row(self.data, base, bpr)
+            for j, (bit_off, _) in enumerate(samples):
+                sb0 = base + bit_off // 8
+                sb1 = base + (bit_off + W - 1) // 8
+                if sb0 <= hi and sb1 >= lo:
+                    self.sel_samples.add(row * self.samples_per_row + j)
 
     def _select_byte(self, gi):
-        if gi < 0 or gi >= len(self.data):
-            return
-        self.sel_byte = gi
-        self.sel_bytes = {gi}
-        # find the sample(s) in this byte's row that overlap this byte
-        row = gi // self.bytes_per_row
-        base = row * self.bytes_per_row
-        local_byte = gi - base
-        W = self.unpacker.bit_width
-        samples = self.unpacker.decode_row(self.data, base, self.bytes_per_row)
-        self.sel_samples = set()
-        for j, (bit_off, _) in enumerate(samples):
-            sb0 = bit_off // 8
-            sb1 = (bit_off + W - 1) // 8
-            if sb0 <= local_byte <= sb1:
-                self.sel_samples.add(row * self.samples_per_row + j)
+        self._select_byte_range(gi, gi)
 
     def goto_offset(self, gi):
         """Select byte `gi` and scroll it into view if not already visible.
@@ -533,8 +592,12 @@ class HexView(QAbstractScrollArea):
         """Human-readable status string for the current selection."""
         if self.sel_byte is None:
             return ""
-        gi = self.sel_byte
-        parts = ["byte 0x%X (%d)" % (gi, gi), "val 0x%02X" % self.data[gi]]
+        lo, hi = min(self.sel_bytes), max(self.sel_bytes)
+        if lo == hi:
+            parts = ["byte 0x%X (%d)" % (lo, lo), "val 0x%02X" % self.data[lo]]
+        else:
+            parts = ["bytes 0x%X-0x%X (%d)" % (lo, hi, hi - lo + 1),
+                     "Ctrl+C to copy"]
         if self.sel_samples:
             j = min(self.sel_samples)
             row = j // self.samples_per_row
@@ -543,8 +606,60 @@ class HexView(QAbstractScrollArea):
                 self.data, row * self.bytes_per_row, self.bytes_per_row)
             if local < len(samples):
                 _, v = samples[local]
-                parts.append("sample #%d = %d (0x%X)" % (j, v, v & ((1 << self.unpacker.bit_width) - 1)))
+                label = "sample #%d = %d (0x%X)" if lo == hi else "first sample #%d = %d (0x%X)"
+                parts.append(label % (j, v, v & ((1 << self.unpacker.bit_width) - 1)))
         return "   ".join(parts)
+
+    # -- clipboard -----------------------------------------------------
+
+    def copy_selection(self):
+        """Copy the selected byte range to the clipboard as offset/length
+        header plus hex, ASCII, and decoded-sample rows, e.g.:
+            Offset: 16,  Length: 5, Bits: 9
+            Hex:    AA BB CC DD EE
+            Ascii:  ....s
+            Bits:   85 341 ...
+        """
+        if not self.sel_bytes:
+            return
+        lo, hi = min(self.sel_bytes), max(self.sel_bytes)
+        chunk = self.data[lo:hi + 1]
+        up = self.unpacker
+        bpr = self.bytes_per_row
+
+        hex_str = " ".join("%02X" % b for b in chunk)
+        ascii_str = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+
+        vals = []
+        for row in range(lo // bpr, hi // bpr + 1):
+            base = row * bpr
+            for bit_off, val in up.decode_row(self.data, base, bpr):
+                sb0 = base + bit_off // 8
+                sb1 = base + (bit_off + up.bit_width - 1) // 8
+                if sb0 <= hi and sb1 >= lo:
+                    vals.append(up.format_value(val, self.hex_decode).strip())
+        bits_str = " ".join(vals)
+
+        header = "Offset: %d,  Length: %d, Bits: %d" % (lo, len(chunk), up.bit_width)
+        text = "%s\n%-8s%s\n%-8s%s\n%-8s%s" % (
+            header, "Hex:", hex_str, "Ascii:", ascii_str, "Bits:", bits_str)
+        QApplication.clipboard().setText(text)
+
+    def keyPressEvent(self, ev):
+        if ev.matches(QKeySequence.Copy):
+            self.copy_selection()
+        else:
+            super().keyPressEvent(ev)
+
+    def contextMenuEvent(self, ev):
+        if not self.sel_bytes:
+            return
+        menu = QMenu(self)
+        act = menu.addAction("Copy")
+        act.setShortcut(QKeySequence.Copy)
+        act.triggered.connect(self.copy_selection)
+        gpos = ev.globalPos() if hasattr(ev, "globalPos") else ev.globalPosition().toPoint()
+        getattr(menu, _QT_EXEC)(gpos)
 
 
 # ---------------------------------------------------------------------------
@@ -1025,12 +1140,19 @@ class AboutDialog(QDialog):
         root.setSpacing(10)
         root.setContentsMargins(16, 16, 16, 16)
 
+        header = QHBoxLayout()
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(app_icon().pixmap(48, 48))
+        header.addWidget(icon_lbl)
+
         name_font = QFont()
         name_font.setPointSize(15)
         name_font.setBold(True)
         name_lbl = QLabel("bit-viewer")
         name_lbl.setFont(name_font)
-        root.addWidget(name_lbl)
+        header.addWidget(name_lbl)
+        header.addStretch(1)
+        root.addLayout(header)
 
         desc = QLabel(
             "%s  —  Hex viewer for binary data with a configurable "
@@ -1065,6 +1187,55 @@ class AboutDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
+# Collapsible toolbar group
+# ---------------------------------------------------------------------------
+
+class CollapsibleGroup(QWidget):
+    """A named toolbar section that starts collapsed to just its name and
+    expands to show its controls. The group name doubles as the label for
+    the group's first control, so an expanded group reads the same as a
+    plain label + widget run (e.g. "Bits: [9]")."""
+
+    def __init__(self, name, parent=None):
+        super().__init__(parent)
+        self._name = name
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        self.toggle = QToolButton()
+        self.toggle.setAutoRaise(True)
+        self.toggle.setCheckable(True)
+        self.toggle.setToolTip("Show/hide the %s controls" % name)
+        self.toggle.clicked.connect(self._on_clicked)
+        lay.addWidget(self.toggle)
+
+        self.content = QWidget()
+        self._content_lay = QHBoxLayout(self.content)
+        self._content_lay.setContentsMargins(0, 0, 0, 0)
+        self._content_lay.setSpacing(6)
+        lay.addWidget(self.content)
+
+        self._set_expanded(False)
+
+    def add_widget(self, w):
+        self._content_lay.addWidget(w)
+        return w
+
+    def add_label(self, text):
+        return self.add_widget(QLabel(text))
+
+    def _on_clicked(self):
+        self._set_expanded(self.toggle.isChecked())
+
+    def _set_expanded(self, on):
+        self.toggle.setChecked(on)
+        self.toggle.setText("%s %s%s" % ("▼" if on else "▶",
+                                         self._name, ":" if on else ""))
+        self.content.setVisible(on)
+
+
+# ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
 
@@ -1074,6 +1245,7 @@ class MainWindow(QMainWindow):
                  signed=False, target_bytes=16):
         super().__init__()
         self.setWindowTitle("bit-viewer %s" % VERSION)
+        self.setWindowIcon(app_icon())
         self.resize(1100, 720)
 
         self.view = HexView()
@@ -1118,65 +1290,69 @@ class MainWindow(QMainWindow):
         def sep():
             f = QFrame(); f.setFrameShape(QFrame.VLine); h.addWidget(f)
 
+        # -- Bits group: Bits, Mode (+ grouped-mode extras) --------------
         sep()
-        h.addWidget(QLabel("Mode:"))
+        bits_grp = CollapsibleGroup("Bits")
+        self.bits_sb = QSpinBox(); self.bits_sb.setRange(1, 64)
+        self.bits_sb.setValue(bit_width)
+        self.bits_sb.valueChanged.connect(self._apply_config)
+        bits_grp.add_widget(self.bits_sb)
+
+        bits_grp.add_label("Mode:")
         self.mode_cb = QComboBox()
         self.mode_cb.addItems(["native", "continuous", "grouped"])
         self.mode_cb.setCurrentText(mode)
         self.mode_cb.currentTextChanged.connect(self._apply_config)
-        h.addWidget(self.mode_cb)
+        bits_grp.add_widget(self.mode_cb)
 
-        h.addWidget(QLabel("Bits:"))
-        self.bits_sb = QSpinBox(); self.bits_sb.setRange(1, 64)
-        self.bits_sb.setValue(bit_width)
-        self.bits_sb.valueChanged.connect(self._apply_config)
-        h.addWidget(self.bits_sb)
-
-        self.grp_lbl = QLabel("Group bytes:")
-        h.addWidget(self.grp_lbl)
+        self.grp_lbl = bits_grp.add_label("Group bytes:")
         self.grp_sb = QSpinBox(); self.grp_sb.setRange(1, 64)
         self.grp_sb.setValue(group_bytes)
         self.grp_sb.valueChanged.connect(self._apply_config)
-        h.addWidget(self.grp_sb)
+        bits_grp.add_widget(self.grp_sb)
 
-        self.spg_lbl = QLabel("Samples/grp:")
-        h.addWidget(self.spg_lbl)
+        self.spg_lbl = bits_grp.add_label("Samples/grp:")
         self.spg_sb = QSpinBox(); self.spg_sb.setRange(1, 64)
         self.spg_sb.setValue(samples_per_group)
         self.spg_sb.valueChanged.connect(self._apply_config)
-        h.addWidget(self.spg_sb)
+        bits_grp.add_widget(self.spg_sb)
+        h.addWidget(bits_grp)
 
+        # -- Order group: Order, Signed ------------------------------------
         sep()
-        h.addWidget(QLabel("Order:"))
+        order_grp = CollapsibleGroup("Order")
         self.order_cb = QComboBox()
         self.order_cb.addItems(["msb", "lsb"])
         self.order_cb.setCurrentText(bit_order)
         self.order_cb.currentTextChanged.connect(self._apply_config)
-        h.addWidget(self.order_cb)
+        order_grp.add_widget(self.order_cb)
 
         self.signed_cb = QCheckBox("Signed")
         self.signed_cb.setChecked(signed)
         self.signed_cb.stateChanged.connect(self._apply_config)
-        h.addWidget(self.signed_cb)
+        order_grp.add_widget(self.signed_cb)
+        h.addWidget(order_grp)
 
+        # -- View group: View (decode), Bytes/row, ASCII -------------------
         sep()
-        h.addWidget(QLabel("Decode:"))
+        view_grp = CollapsibleGroup("View")
         self.disp_cb = QComboBox()
         self.disp_cb.addItems(["decimal", "hex"])
         self.disp_cb.currentTextChanged.connect(self._apply_config)
-        h.addWidget(self.disp_cb)
+        view_grp.add_widget(self.disp_cb)
 
-        h.addWidget(QLabel("Bytes/row:"))
+        view_grp.add_label("Bytes/row:")
         self.bpr_cb = QComboBox()
         self.bpr_cb.addItems(["8", "16", "32"])
         self.bpr_cb.setCurrentText(str(target_bytes))
         self.bpr_cb.currentTextChanged.connect(self._apply_config)
-        h.addWidget(self.bpr_cb)
+        view_grp.add_widget(self.bpr_cb)
 
         self.ascii_cb = QCheckBox("ASCII")
         self.ascii_cb.setChecked(True)
         self.ascii_cb.stateChanged.connect(self._apply_config)
-        h.addWidget(self.ascii_cb)
+        view_grp.add_widget(self.ascii_cb)
+        h.addWidget(view_grp)
 
         self.image_btn = QPushButton("Image…")
         self.image_btn.clicked.connect(self._on_image)
@@ -1408,6 +1584,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("bit-viewer")
+    app.setWindowIcon(app_icon())
     win = MainWindow(
         initial_path=args.input,
         mode=args.mode,

@@ -12,8 +12,12 @@ jobs:
         include:
           - os: macos-latest
             artifact: bit-viewer
+            icon: icon.icns
+            add_data_sep: ":"
           - os: windows-latest
             artifact: bit-viewer.exe
+            icon: icon.ico
+            add_data_sep: ";"
 
     runs-on: ${{ matrix.os }}
 
@@ -28,7 +32,11 @@ jobs:
         run: pip install -r requirements.txt pyinstaller
 
       - name: Build
-        run: pyinstaller --onefile --windowed --name bit-viewer bit-viewer.py
+        run: >-
+          pyinstaller --onefile --windowed --name bit-viewer
+          --icon "${{ matrix.icon }}"
+          --add-data "icon.png${{ matrix.add_data_sep }}."
+          bit-viewer.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
