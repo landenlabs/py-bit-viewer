@@ -34,7 +34,7 @@ try:
     from PyQt5.QtCore import Qt, pyqtSignal, QRect
     from PyQt5.QtGui import (
         QFont, QFontMetrics, QPainter, QColor, QPen, QImage, QPixmap,
-        QIntValidator, QCursor, QIcon, QKeySequence,
+        QIntValidator, QCursor, QIcon, QKeySequence, QPalette,
     )
 except ImportError:
     try:
@@ -47,7 +47,7 @@ except ImportError:
         from PyQt6.QtCore import Qt, pyqtSignal, QRect
         from PyQt6.QtGui import (
             QFont, QFontMetrics, QPainter, QColor, QPen, QImage, QPixmap,
-            QIntValidator, QCursor, QIcon, QKeySequence,
+            QIntValidator, QCursor, QIcon, QKeySequence, QPalette,
         )
         # PyQt6 renamed enums — wire compat aliases onto the Qt/class objects
         Qt.AlignLeft            = Qt.AlignmentFlag.AlignLeft
@@ -66,6 +66,17 @@ except ImportError:
         QImage.Format_Indexed8  = QImage.Format.Format_Indexed8
         QImage.Format_RGBA8888  = QImage.Format.Format_RGBA8888
         QKeySequence.Copy       = QKeySequence.StandardKey.Copy
+        QPalette.Window          = QPalette.ColorRole.Window
+        QPalette.WindowText      = QPalette.ColorRole.WindowText
+        QPalette.Base            = QPalette.ColorRole.Base
+        QPalette.AlternateBase   = QPalette.ColorRole.AlternateBase
+        QPalette.Text            = QPalette.ColorRole.Text
+        QPalette.Button          = QPalette.ColorRole.Button
+        QPalette.ButtonText      = QPalette.ColorRole.ButtonText
+        QPalette.ToolTipBase     = QPalette.ColorRole.ToolTipBase
+        QPalette.ToolTipText     = QPalette.ColorRole.ToolTipText
+        QPalette.Highlight       = QPalette.ColorRole.Highlight
+        QPalette.HighlightedText = QPalette.ColorRole.HighlightedText
         _QT_EXEC = "exec"
     except ImportError:
         print("Error: PyQt5 or PyQt6 required.  Install: pip install PyQt5", file=sys.stderr)
@@ -98,17 +109,111 @@ def app_icon():
     return QIcon(path) if os.path.isfile(path) else QIcon()
 
 
-# Colors (theme-independent so it looks the same regardless of system palette)
-C_BG        = QColor(253, 253, 250)
-C_OFFSET    = QColor(150, 150, 150)
-C_HEX       = QColor(30, 30, 30)
-C_HEX_ALT   = QColor(90, 90, 160)   # every other byte column, for readability
-C_ASCII     = QColor(40, 110, 40)
-C_DECODE    = QColor(150, 40, 40)
-C_SEL_BYTE  = QColor(255, 236, 150)
-C_SEL_SAMP  = QColor(190, 225, 255)
-C_GRID      = QColor(225, 225, 225)
-C_HEADER    = QColor(245, 245, 240)
+# ---------------------------------------------------------------------------
+# Theme (light / dark)
+# ---------------------------------------------------------------------------
+#
+# The hex/ascii/decode pane is custom-painted (QPainter), so it can't pick up
+# a Qt stylesheet — its palette is a plain dict of QColors, reassigned onto
+# the C_* globals below by _set_hex_palette(). Everything else (toolbar,
+# dialogs, combo boxes, ...) is themed via QApplication palette + stylesheet,
+# same approach as LanDen Labs' adb-log-viewer.
+
+_LIGHT_HEX_PALETTE = dict(
+    bg=QColor(253, 253, 250), offset=QColor(150, 150, 150),
+    hex=QColor(30, 30, 30), hex_alt=QColor(90, 90, 160),
+    ascii=QColor(40, 110, 40), decode=QColor(150, 40, 40),
+    sel_byte=QColor(255, 236, 150), sel_samp=QColor(190, 225, 255),
+    grid=QColor(225, 225, 225),
+)
+_DARK_HEX_PALETTE = dict(
+    bg=QColor(32, 33, 36), offset=QColor(140, 140, 145),
+    hex=QColor(215, 215, 215), hex_alt=QColor(150, 180, 255),
+    ascii=QColor(120, 200, 120), decode=QColor(235, 130, 130),
+    sel_byte=QColor(120, 95, 15), sel_samp=QColor(40, 75, 120),
+    grid=QColor(55, 56, 60),
+)
+
+IS_DARK = False   # current theme; flipped by apply_theme()
+
+# Populated by _set_hex_palette() below; HexView/ImageCanvas paintEvent()
+# read these as plain module globals so a theme switch takes effect on the
+# very next repaint with no per-widget plumbing.
+C_BG = C_OFFSET = C_HEX = C_HEX_ALT = C_ASCII = C_DECODE = None
+C_SEL_BYTE = C_SEL_SAMP = C_GRID = None
+
+
+def _set_hex_palette(dark):
+    global C_BG, C_OFFSET, C_HEX, C_HEX_ALT, C_ASCII, C_DECODE
+    global C_SEL_BYTE, C_SEL_SAMP, C_GRID
+    p = _DARK_HEX_PALETTE if dark else _LIGHT_HEX_PALETTE
+    C_BG, C_OFFSET, C_HEX, C_HEX_ALT = p["bg"], p["offset"], p["hex"], p["hex_alt"]
+    C_ASCII, C_DECODE = p["ascii"], p["decode"]
+    C_SEL_BYTE, C_SEL_SAMP, C_GRID = p["sel_byte"], p["sel_samp"], p["grid"]
+
+
+_set_hex_palette(False)   # seed the globals so importing this module is safe
+
+
+_DARK_QSS = """
+QMainWindow, QDialog { background-color: #202124; color: #d0d0d0; }
+QLabel { color: #d0d0d0; background-color: transparent; }
+QToolButton, QPushButton {
+    background-color: #3a3a3a; color: #d0d0d0;
+    border: 1px solid #505050; border-radius: 4px; padding: 4px 8px;
+}
+QToolButton:hover, QPushButton:hover { background-color: #4a4a4a; }
+QToolButton:pressed, QPushButton:pressed { background-color: #2d2d2d; }
+QToolButton:checked { background-color: #505050; }
+QComboBox, QSpinBox, QLineEdit {
+    background-color: #3c3c3c; color: #e0e0e0;
+    border: 1px solid #505050; border-radius: 4px; padding: 2px 4px;
+}
+QComboBox QAbstractItemView {
+    background-color: #3c3c3c; color: #e0e0e0;
+    selection-background-color: #264f78; outline: none;
+}
+QCheckBox { color: #d0d0d0; }
+QStatusBar { background-color: #2a2a2d; color: #c0c0c0; border-top: 1px solid #454545; }
+QStatusBar QLabel { background-color: transparent; }
+QScrollBar:vertical, QScrollBar:horizontal { background-color: #202124; }
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+    background-color: #4a4a4a; border-radius: 4px;
+}
+QToolTip { background-color: #3c3c3c; color: #e0e0e0; border: 1px solid #505050; }
+"""
+
+
+def apply_theme(dark):
+    """Switch the whole app between light and dark: Qt palette + stylesheet
+    for the standard widgets, plus the hex/ascii/decode pane's own palette.
+    Safe to call before a HexView exists; it only repaints ones already on
+    screen when the caller updates them afterwards."""
+    global IS_DARK
+    IS_DARK = bool(dark)
+    _set_hex_palette(IS_DARK)
+    app = QApplication.instance()
+    if app is None:
+        return
+    app.setStyle("Fusion")
+    if IS_DARK:
+        pal = QPalette()
+        pal.setColor(QPalette.Window,          QColor(45, 45, 48))
+        pal.setColor(QPalette.WindowText,      QColor(220, 220, 220))
+        pal.setColor(QPalette.Base,            QColor(60, 60, 60))
+        pal.setColor(QPalette.AlternateBase,   QColor(53, 53, 53))
+        pal.setColor(QPalette.Text,            QColor(220, 220, 220))
+        pal.setColor(QPalette.Button,          QColor(58, 58, 58))
+        pal.setColor(QPalette.ButtonText,      QColor(220, 220, 220))
+        pal.setColor(QPalette.ToolTipBase,     QColor(60, 60, 60))
+        pal.setColor(QPalette.ToolTipText,     QColor(220, 220, 220))
+        pal.setColor(QPalette.Highlight,       QColor(38, 79, 120))
+        pal.setColor(QPalette.HighlightedText, QColor(255, 255, 255))
+        app.setPalette(pal)
+        app.setStyleSheet(_DARK_QSS)
+    else:
+        app.setPalette(app.style().standardPalette())
+        app.setStyleSheet("")
 
 
 # ---------------------------------------------------------------------------
@@ -955,7 +1060,21 @@ class ImageDialog(QDialog):
         fig = Figure(figsize=(5.12, 4.0), dpi=100)
         canvas = FigureCanvasAgg(fig)
         ax = fig.add_subplot(111)
-        ax.hist(values, bins=256, color='steelblue', edgecolor='none')
+        if IS_DARK:
+            fig.patch.set_facecolor("#202124")
+            ax.set_facecolor("#202124")
+            ax.tick_params(colors="#d0d0d0")
+            for label in ax.get_xticklabels() + ax.get_yticklabels():
+                label.set_color("#d0d0d0")
+            ax.xaxis.label.set_color("#d0d0d0")
+            ax.yaxis.label.set_color("#d0d0d0")
+            ax.title.set_color("#d0d0d0")
+            for spine in ax.spines.values():
+                spine.set_color("#505050")
+            bar_color = "#6fa8dc"
+        else:
+            bar_color = "steelblue"
+        ax.hist(values, bins=256, color=bar_color, edgecolor='none')
         ax.set_xlabel('Value')
         ax.set_ylabel('Count')
         ax.set_title('n=%d  [%g, %g]' % (len(values), vmin, vmax))
@@ -979,16 +1098,16 @@ class ImageDialog(QDialog):
         plot_w, plot_h = W - ml - mr, H - mt - mb
 
         pm = QPixmap(W, H)
-        pm.fill(QColor(255, 255, 255))
+        pm.fill(C_BG)
         p = QPainter(pm)
-        bar = QColor(70, 130, 180)   # steelblue
+        bar = QColor(100, 160, 220) if IS_DARK else QColor(70, 130, 180)   # steelblue
         for i, c in enumerate(counts):
             bh = c * plot_h // peak
             x0 = ml + i * plot_w // bins
             x1 = ml + (i + 1) * plot_w // bins
             if bh:
                 p.fillRect(x0, H - mb - bh, max(1, x1 - x0), bh, bar)
-        p.setPen(QColor(0, 0, 0))
+        p.setPen(C_HEX)
         p.drawLine(ml, mt, ml, H - mb)              # y axis
         p.drawLine(ml, H - mb, W - mr, H - mb)      # x axis
         p.drawText(ml, mt - 8,
@@ -1360,6 +1479,12 @@ class MainWindow(QMainWindow):
 
         h.addStretch(1)
 
+        self.theme_btn = QPushButton("◑")   # ◑ half-black/half-white circle
+        self.theme_btn.setFixedSize(28, 28)
+        self.theme_btn.setToolTip("Toggle light / dark theme")
+        self.theme_btn.clicked.connect(self._on_toggle_theme)
+        h.addWidget(self.theme_btn)
+
         self.about_btn = QPushButton("?")
         self.about_btn.setFixedSize(28, 28)
         self.about_btn.setToolTip("Show the About dialog (version and credits)")
@@ -1392,6 +1517,14 @@ class MainWindow(QMainWindow):
 
     def _on_about(self):
         getattr(AboutDialog(self), _QT_EXEC)()
+
+    def _on_toggle_theme(self):
+        """Flip light/dark. The button's own glyph never changes — only the
+        app's colors do — per the request that drove this feature."""
+        apply_theme(not IS_DARK)
+        self.view.viewport().update()
+        if self._img_dialog is not None:
+            self._img_dialog.canvas.update()
 
     def _apply_config(self, *_):
         mode = self.mode_cb.currentText()
@@ -1585,6 +1718,7 @@ def main():
     app = QApplication(sys.argv)
     app.setApplicationName("bit-viewer")
     app.setWindowIcon(app_icon())
+    apply_theme(False)
     win = MainWindow(
         initial_path=args.input,
         mode=args.mode,
