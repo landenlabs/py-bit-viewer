@@ -15,6 +15,7 @@ fully inside its row and hex<->decoded selection stays exactly in sync.
 
 import sys
 import os
+import re
 import math
 import argparse
 import traceback
@@ -30,6 +31,7 @@ try:
         QLabel, QPushButton, QSpinBox, QComboBox, QCheckBox, QFileDialog,
         QAbstractScrollArea, QSizePolicy, QFrame, QDialog, QLineEdit,
         QScrollArea, QFormLayout, QToolTip, QToolButton, QMenu,
+        QButtonGroup, QShortcut,
     )
     from PyQt5.QtCore import Qt, pyqtSignal, QRect
     from PyQt5.QtGui import (
@@ -43,11 +45,12 @@ except ImportError:
             QLabel, QPushButton, QSpinBox, QComboBox, QCheckBox, QFileDialog,
             QAbstractScrollArea, QSizePolicy, QFrame, QDialog, QLineEdit,
             QScrollArea, QFormLayout, QToolTip, QToolButton, QMenu,
+            QButtonGroup,
         )
         from PyQt6.QtCore import Qt, pyqtSignal, QRect
         from PyQt6.QtGui import (
             QFont, QFontMetrics, QPainter, QColor, QPen, QImage, QPixmap,
-            QIntValidator, QCursor, QIcon, QKeySequence, QPalette,
+            QIntValidator, QCursor, QIcon, QKeySequence, QPalette, QShortcut,
         )
         # PyQt6 renamed enums — wire compat aliases onto the Qt/class objects
         Qt.AlignLeft            = Qt.AlignmentFlag.AlignLeft
@@ -66,6 +69,7 @@ except ImportError:
         QImage.Format_Indexed8  = QImage.Format.Format_Indexed8
         QImage.Format_RGBA8888  = QImage.Format.Format_RGBA8888
         QKeySequence.Copy       = QKeySequence.StandardKey.Copy
+        Qt.Key_Escape           = Qt.Key.Key_Escape
         QPalette.Window          = QPalette.ColorRole.Window
         QPalette.WindowText      = QPalette.ColorRole.WindowText
         QPalette.Base            = QPalette.ColorRole.Base
@@ -125,6 +129,7 @@ _LIGHT_HEX_PALETTE = dict(
     ascii=QColor(40, 110, 40), decode=QColor(150, 40, 40),
     sel_byte=QColor(255, 236, 150), sel_samp=QColor(190, 225, 255),
     grid=QColor(225, 225, 225),
+    match=QColor(255, 145, 0), match_cur=QColor(255, 179, 71),
 )
 _DARK_HEX_PALETTE = dict(
     bg=QColor(32, 33, 36), offset=QColor(140, 140, 145),
@@ -132,6 +137,7 @@ _DARK_HEX_PALETTE = dict(
     ascii=QColor(120, 200, 120), decode=QColor(235, 130, 130),
     sel_byte=QColor(120, 95, 15), sel_samp=QColor(40, 75, 120),
     grid=QColor(55, 56, 60),
+    match=QColor(255, 152, 0), match_cur=QColor(255, 111, 0),
 )
 
 IS_DARK = False   # current theme; flipped by apply_theme()
@@ -141,15 +147,17 @@ IS_DARK = False   # current theme; flipped by apply_theme()
 # very next repaint with no per-widget plumbing.
 C_BG = C_OFFSET = C_HEX = C_HEX_ALT = C_ASCII = C_DECODE = None
 C_SEL_BYTE = C_SEL_SAMP = C_GRID = None
+C_MATCH = C_MATCH_CUR = None
 
 
 def _set_hex_palette(dark):
     global C_BG, C_OFFSET, C_HEX, C_HEX_ALT, C_ASCII, C_DECODE
-    global C_SEL_BYTE, C_SEL_SAMP, C_GRID
+    global C_SEL_BYTE, C_SEL_SAMP, C_GRID, C_MATCH, C_MATCH_CUR
     p = _DARK_HEX_PALETTE if dark else _LIGHT_HEX_PALETTE
     C_BG, C_OFFSET, C_HEX, C_HEX_ALT = p["bg"], p["offset"], p["hex"], p["hex_alt"]
     C_ASCII, C_DECODE = p["ascii"], p["decode"]
     C_SEL_BYTE, C_SEL_SAMP, C_GRID = p["sel_byte"], p["sel_samp"], p["grid"]
+    C_MATCH, C_MATCH_CUR = p["match"], p["match_cur"]
 
 
 _set_hex_palette(False)   # seed the globals so importing this module is safe
@@ -352,6 +360,28 @@ class BitUnpacker:
             pos += bb
         return out[:raw][::step][:count], start, min(pos, len(data))
 
+    def iter_samples(self, data):
+        """Yield (byte_lo, byte_hi, value) for every sample across the whole
+        buffer, in order. Walks base-block-sized chunks (not the whole
+        buffer at once like decode_row's continuous branch does), so this
+        stays fast and exact regardless of file size — used by the decimal
+        search, which needs every decoded value in the file."""
+        if self.mode == 'native':
+            for i, b in enumerate(data):
+                yield i, i, (self._finish(b) if self.signed else b)
+            return
+        bb, _ = self.base_block()
+        W = self.bit_width
+        pos = 0
+        n = len(data)
+        while pos < n:
+            chunk = data[pos:pos + bb]
+            out = []
+            self._read_block(chunk, out, 0)
+            for bit_off, v in out:
+                yield pos + bit_off // 8, pos + (bit_off + W - 1) // 8, v
+            pos += bb
+
     def sample_span(self, count, skip=0):
         """Bytes a full image of `count` samples (with `skip`) consumes,
         independent of file length. Used to count/index whole chunks."""
@@ -391,6 +421,143 @@ class BitUnpacker:
 
 
 # ---------------------------------------------------------------------------
+# Search (byte/ascii/decoded-sample search across the whole buffer)
+# ---------------------------------------------------------------------------
+#
+# Each search domain has its own literal-token and regex forms:
+#   hex      - raw bytes; regex runs against a canonical "XX XX XX ..." string
+#              (2 hex digits/byte, single-space separated).
+#   ascii    - regex matches against the same dot-substituted text the ASCII
+#              column renders (char index == byte offset 1:1); literal
+#              search instead matches the raw bytes directly (bytes.find),
+#              skipping that O(n) render entirely.
+#   decimal  - decoded *sample values* (via BitUnpacker.iter_samples), not
+#              raw bytes; regex runs against a canonical "v v v ..." string
+#              of formatted values, tracked with variable-width spans.
+# All three return a sorted list of inclusive (byte_lo, byte_hi) ranges.
+
+def _parse_hex_tokens(query):
+    """'3F 4F 5F' (or an unspaced run like '3F4F5F') -> bytes."""
+    text = query.strip()
+    if not text:
+        return b""
+    tokens = text.split()
+    if len(tokens) == 1 and len(tokens[0]) > 2 and len(tokens[0]) % 2 == 0:
+        tokens = [tokens[0][i:i + 2] for i in range(0, len(tokens[0]), 2)]
+    try:
+        return bytes(int(t, 16) for t in tokens)
+    except ValueError:
+        raise ValueError("invalid hex token in %r" % query)
+
+
+def search_hex(data, query, use_regex):
+    if use_regex:
+        canon = " ".join("%02X" % b for b in data)
+        ranges = []
+        for m in re.finditer(query, canon):
+            if m.start() == m.end():
+                continue
+            ranges.append((m.start() // 3, (m.end() - 1) // 3))
+        return ranges
+    pattern = _parse_hex_tokens(query)
+    if not pattern:
+        return []
+    ranges = []
+    start = 0
+    while True:
+        idx = data.find(pattern, start)
+        if idx < 0:
+            break
+        ranges.append((idx, idx + len(pattern) - 1))
+        start = idx + 1
+    return ranges
+
+
+def _ascii_render(data):
+    return "".join(chr(b) if 32 <= b < 127 else "." for b in data)
+
+
+def search_ascii(data, query, use_regex):
+    if not query:
+        return []
+    if use_regex:
+        text = _ascii_render(data)
+        ranges = []
+        for m in re.finditer(query, text):
+            if m.start() == m.end():
+                continue
+            ranges.append((m.start(), m.end() - 1))
+        return ranges
+    # Literal search: match the raw bytes directly (fast C-level bytes.find)
+    # instead of building an O(n) rendered-text copy of the whole buffer.
+    try:
+        pattern = query.encode("latin1")
+    except UnicodeEncodeError:
+        raise ValueError("query contains non-byte characters: %r" % query)
+    ranges = []
+    start = 0
+    while True:
+        idx = data.find(pattern, start)
+        if idx < 0:
+            break
+        ranges.append((idx, idx + len(pattern) - 1))
+        start = idx + 1
+    return ranges
+
+
+def _parse_int_tokens(query):
+    text = query.strip()
+    if not text:
+        return []
+    try:
+        return [int(t) for t in text.replace(",", " ").split()]
+    except ValueError:
+        raise ValueError("invalid integer in %r" % query)
+
+
+def search_decimal(data, unpacker, query, use_regex):
+    samples = list(unpacker.iter_samples(data))   # (byte_lo, byte_hi, value)
+    if not samples:
+        return []
+    if use_regex:
+        parts, spans = [], []
+        pos = 0
+        for byte_lo, byte_hi, v in samples:
+            s = str(v)
+            spans.append((pos, pos + len(s), byte_lo, byte_hi))
+            parts.append(s)
+            pos += len(s) + 1
+        canon = " ".join(parts)
+        ranges = []
+        for m in re.finditer(query, canon):
+            if m.start() == m.end():
+                continue
+            hit = [sp for sp in spans if sp[1] > m.start() and sp[0] < m.end()]
+            if hit:
+                ranges.append((min(h[2] for h in hit), max(h[3] for h in hit)))
+        return ranges
+    tokens = _parse_int_tokens(query)
+    if not tokens:
+        return []
+    values = [v for _, _, v in samples]
+    n = len(tokens)
+    ranges = []
+    if n == 1:
+        tok = tokens[0]
+        for i, v in enumerate(values):
+            if v == tok:
+                ranges.append((samples[i][0], samples[i][1]))
+        return ranges
+    # Multi-value sequence: only compare the full slice where the first
+    # value already matches, instead of slicing/comparing at every offset.
+    first = tokens[0]
+    for i in range(len(values) - n + 1):
+        if values[i] == first and values[i:i + n] == tokens:
+            ranges.append((samples[i][0], samples[i + n - 1][1]))
+    return ranges
+
+
+# ---------------------------------------------------------------------------
 # Virtualized painted hex/decode view
 # ---------------------------------------------------------------------------
 
@@ -407,11 +574,14 @@ class HexView(QAbstractScrollArea):
         self.samples_per_row = 16
         self.target_bytes = 16
         self.show_ascii = True
+        self.show_decode = True          # decoded-samples pane visible (bits > 0)
         self.hex_decode = False          # decoded pane as hex (True) or decimal
         self.sel_byte = None             # global byte index, or None
         self.sel_samples = set()         # global sample indices to highlight
         self.sel_bytes = set()           # global byte indices to highlight
         self._drag_anchor = None         # (lo, hi) byte range where a drag started
+        self.search_ranges = []          # sorted [(lo, hi), ...] byte ranges
+        self.search_cur = -1             # index into search_ranges, or -1
 
         self.setFocusPolicy(Qt.StrongFocus)
         f = QFont("Menlo")
@@ -433,6 +603,8 @@ class HexView(QAbstractScrollArea):
         self.sel_bytes.clear()
         self.sel_samples.clear()
         self._drag_anchor = None
+        self.search_ranges = []
+        self.search_cur = -1
         self._recompute()
         self.selectionChanged.emit()
 
@@ -446,6 +618,10 @@ class HexView(QAbstractScrollArea):
         self.show_ascii = bool(on)
         self._recompute()
 
+    def set_show_decode(self, on):
+        self.show_decode = bool(on)
+        self._recompute()
+
     def set_hex_decode(self, on):
         self.hex_decode = bool(on)
         self._recompute()
@@ -457,8 +633,12 @@ class HexView(QAbstractScrollArea):
         self.ch = fm.horizontalAdvance("0")
         self.line_h = fm.height() + 4
         self.ascent = fm.ascent()
-        self.bytes_per_row, self.samples_per_row = \
-            self.unpacker.row_layout(self.target_bytes)
+        if self.show_decode:
+            self.bytes_per_row, self.samples_per_row = \
+                self.unpacker.row_layout(self.target_bytes)
+        else:
+            self.bytes_per_row = max(1, self.target_bytes)
+            self.samples_per_row = 0
         bpr = self.bytes_per_row
 
         # x positions in pixels (relative to content origin)
@@ -474,9 +654,14 @@ class HexView(QAbstractScrollArea):
         else:
             self.ascii_w = 0
             self.x_dec = self.x_hex + self.hex_w + 2 * self.ch
-        self.fc = self.unpacker.field_chars(self.hex_decode)
-        self.dec_field_w = (self.fc + 1) * self.ch
-        self.dec_w = self.samples_per_row * self.dec_field_w
+        if self.show_decode:
+            self.fc = self.unpacker.field_chars(self.hex_decode)
+            self.dec_field_w = (self.fc + 1) * self.ch
+            self.dec_w = self.samples_per_row * self.dec_field_w
+        else:
+            self.fc = 0
+            self.dec_field_w = 0
+            self.dec_w = 0
         self.content_w = self.x_dec + self.dec_w + 2 * self.ch
 
         self.total_rows = (len(self.data) + bpr - 1) // bpr if bpr else 0
@@ -541,6 +726,30 @@ class HexView(QAbstractScrollArea):
                         ax = xoff + self.x_ascii + i * self.ch
                         p.fillRect(QRect(ax, y, self.ch, self.line_h), C_SEL_BYTE)
 
+            # search-match backgrounds (hex column + ascii column); current
+            # match is filled, other matches are outlined so they read as
+            # "found" without being confused with the click-selection color
+            row_hi = base + len(chunk) - 1
+            for gk, mlo, mhi in self._matches_in(base, row_hi):
+                is_cur = (gk == self.search_cur)
+                color = C_MATCH_CUR if is_cur else C_MATCH
+                for i in range(max(mlo, base) - base, min(mhi, row_hi) - base + 1):
+                    bx = xoff + self._byte_x(i)
+                    rect = QRect(bx - self.ch // 4, y, int(2.5 * self.ch), self.line_h)
+                    if is_cur:
+                        p.fillRect(rect, color)
+                    else:
+                        p.setPen(QPen(color, 2))
+                        p.drawRect(rect)
+                    if self.show_ascii:
+                        ax = xoff + self.x_ascii + i * self.ch
+                        arect = QRect(ax, y, self.ch, self.line_h)
+                        if is_cur:
+                            p.fillRect(arect, color)
+                        else:
+                            p.setPen(QPen(color, 2))
+                            p.drawRect(arect)
+
             # hex bytes + ascii
             for i, b in enumerate(chunk):
                 bx = xoff + self._byte_x(i)
@@ -552,20 +761,35 @@ class HexView(QAbstractScrollArea):
                     p.drawText(xoff + self.x_ascii + i * self.ch, y + self.ascent, ch)
 
             # decoded samples
-            samples = up.decode_row(self.data, base, bpr)
-            sample_base = row * self.samples_per_row
-            for j, (bit_off, val) in enumerate(samples):
-                gj = sample_base + j
-                dx = xoff + self.x_dec + j * self.dec_field_w
-                if gj in self.sel_samples:
-                    p.fillRect(QRect(dx - self.ch // 4, y,
-                                     self.dec_field_w, self.line_h), C_SEL_SAMP)
-                p.setPen(C_DECODE)
-                p.drawText(dx, y + self.ascent, up.format_value(val, as_hex))
+            if self.show_decode:
+                samples = up.decode_row(self.data, base, bpr)
+                sample_base = row * self.samples_per_row
+                for j, (bit_off, val) in enumerate(samples):
+                    gj = sample_base + j
+                    dx = xoff + self.x_dec + j * self.dec_field_w
+                    if gj in self.sel_samples:
+                        p.fillRect(QRect(dx - self.ch // 4, y,
+                                         self.dec_field_w, self.line_h), C_SEL_SAMP)
+                    sb0 = base + bit_off // 8
+                    sb1 = base + (bit_off + up.bit_width - 1) // 8
+                    dec_hits = self._matches_in(sb0, sb1)
+                    if dec_hits:
+                        gk = dec_hits[0][0]
+                        rect = QRect(dx - self.ch // 4, y, self.dec_field_w, self.line_h)
+                        if gk == self.search_cur:
+                            p.fillRect(rect, C_MATCH_CUR)
+                        else:
+                            p.setPen(QPen(C_MATCH, 2))
+                            p.drawRect(rect)
+                    p.setPen(C_DECODE)
+                    p.drawText(dx, y + self.ascent, up.format_value(val, as_hex))
 
         # column separators
+        seps = [self.x_hex - self.ch]
+        if self.show_decode:
+            seps.append(self.x_dec - self.ch)
         p.setPen(QPen(C_GRID))
-        for x in (self.x_hex - self.ch, self.x_dec - self.ch):
+        for x in seps:
             p.drawLine(xoff + x, 0, xoff + x, self.viewport().height())
         if self.show_ascii:
             p.drawLine(xoff + self.x_ascii - self.ch, 0,
@@ -628,7 +852,7 @@ class HexView(QAbstractScrollArea):
         if row_len <= 0:
             return None
 
-        if x >= self.x_dec:
+        if self.show_decode and x >= self.x_dec:
             samples = self.unpacker.decode_row(self.data, base, self.bytes_per_row)
             if not samples:
                 return None
@@ -664,16 +888,17 @@ class HexView(QAbstractScrollArea):
         self.sel_byte = lo
         self.sel_bytes = set(range(lo, hi + 1))
         self.sel_samples = set()
-        bpr = self.bytes_per_row
-        W = self.unpacker.bit_width
-        for row in range(lo // bpr, hi // bpr + 1):
-            base = row * bpr
-            samples = self.unpacker.decode_row(self.data, base, bpr)
-            for j, (bit_off, _) in enumerate(samples):
-                sb0 = base + bit_off // 8
-                sb1 = base + (bit_off + W - 1) // 8
-                if sb0 <= hi and sb1 >= lo:
-                    self.sel_samples.add(row * self.samples_per_row + j)
+        if self.show_decode:
+            bpr = self.bytes_per_row
+            W = self.unpacker.bit_width
+            for row in range(lo // bpr, hi // bpr + 1):
+                base = row * bpr
+                samples = self.unpacker.decode_row(self.data, base, bpr)
+                for j, (bit_off, _) in enumerate(samples):
+                    sb0 = base + bit_off // 8
+                    sb1 = base + (bit_off + W - 1) // 8
+                    if sb0 <= hi and sb1 >= lo:
+                        self.sel_samples.add(row * self.samples_per_row + j)
 
     def _select_byte(self, gi):
         self._select_byte_range(gi, gi)
@@ -686,6 +911,35 @@ class HexView(QAbstractScrollArea):
         gi = max(0, min(int(gi), len(self.data) - 1))
         self._select_byte(gi)
         row = gi // self.bytes_per_row
+        vbar = self.verticalScrollBar()
+        vis = self._visible_rows()
+        if row < vbar.value() or row >= vbar.value() + vis:
+            vbar.setValue(max(0, row - vis // 2))
+        self.viewport().update()
+        self.selectionChanged.emit()
+
+    # -- search matches ------------------------------------------------
+
+    def set_search_ranges(self, ranges):
+        """Install the current search results (sorted (lo, hi) byte ranges)
+        for overlay highlighting; clears which one is "current"."""
+        self.search_ranges = sorted(ranges)
+        self.search_cur = -1
+        self.viewport().update()
+
+    def _matches_in(self, lo, hi):
+        """search_ranges overlapping byte span [lo, hi], as (index, mlo, mhi)."""
+        return [(gk, mlo, mhi) for gk, (mlo, mhi) in enumerate(self.search_ranges)
+                if mhi >= lo and mlo <= hi]
+
+    def goto_search(self, index):
+        """Select match `index`, scroll it into view, and mark it current."""
+        if not (0 <= index < len(self.search_ranges)):
+            return
+        self.search_cur = index
+        lo, hi = self.search_ranges[index]
+        self._select_byte_range(lo, hi)
+        row = lo // self.bytes_per_row
         vbar = self.verticalScrollBar()
         vis = self._visible_rows()
         if row < vbar.value() or row >= vbar.value() + vis:
@@ -717,24 +971,25 @@ class HexView(QAbstractScrollArea):
 
     # -- clipboard -----------------------------------------------------
 
-    def copy_selection(self):
-        """Copy the selected byte range to the clipboard as offset/length
-        header plus hex, ASCII, and decoded-sample rows, e.g.:
-            Offset: 16,  Length: 5, Bits: 9
-            Hex:    AA BB CC DD EE
-            Ascii:  ....s
-            Bits:   85 341 ...
-        """
+    def _selected_chunk(self):
+        """(lo, hi, bytes) for the current byte selection, or None."""
         if not self.sel_bytes:
-            return
+            return None
         lo, hi = min(self.sel_bytes), max(self.sel_bytes)
-        chunk = self.data[lo:hi + 1]
+        return lo, hi, self.data[lo:hi + 1]
+
+    @staticmethod
+    def _hex_text(chunk):
+        return " ".join("%02X" % b for b in chunk)
+
+    @staticmethod
+    def _ascii_text(chunk):
+        return "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+
+    def _decimal_values(self, lo, hi):
+        """Formatted decoded-sample values overlapping byte span [lo, hi]."""
         up = self.unpacker
         bpr = self.bytes_per_row
-
-        hex_str = " ".join("%02X" % b for b in chunk)
-        ascii_str = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
-
         vals = []
         for row in range(lo // bpr, hi // bpr + 1):
             base = row * bpr
@@ -743,16 +998,61 @@ class HexView(QAbstractScrollArea):
                 sb1 = base + (bit_off + up.bit_width - 1) // 8
                 if sb0 <= hi and sb1 >= lo:
                     vals.append(up.format_value(val, self.hex_decode).strip())
-        bits_str = " ".join(vals)
+        return vals
 
-        header = "Offset: %d,  Length: %d, Bits: %d" % (lo, len(chunk), up.bit_width)
-        text = "%s\n%-8s%s\n%-8s%s\n%-8s%s" % (
-            header, "Hex:", hex_str, "Ascii:", ascii_str, "Bits:", bits_str)
-        QApplication.clipboard().setText(text)
+    def copy_hex(self):
+        """Copy just the selected bytes as hex, e.g. '55 44 33 22'."""
+        sel = self._selected_chunk()
+        if not sel:
+            return
+        _, _, chunk = sel
+        QApplication.clipboard().setText(self._hex_text(chunk))
+
+    def copy_ascii(self):
+        """Copy just the selected bytes rendered as ASCII (dot-substituted)."""
+        sel = self._selected_chunk()
+        if not sel:
+            return
+        _, _, chunk = sel
+        QApplication.clipboard().setText(self._ascii_text(chunk))
+
+    def copy_decimal(self):
+        """Copy just the decoded sample values overlapping the selection."""
+        sel = self._selected_chunk()
+        if not sel or not self.show_decode:
+            return
+        lo, hi, _ = sel
+        QApplication.clipboard().setText(" ".join(self._decimal_values(lo, hi)))
+
+    def copy_all(self):
+        """Copy the selected byte range as an offset/length header plus
+        hex, ASCII, and decoded-sample rows, e.g.:
+            Offset: 16,  Length: 5, Bits: 9
+            Hex:    AA BB CC DD EE
+            Ascii:  ....s
+            Bits:   85 341 ...
+        """
+        sel = self._selected_chunk()
+        if not sel:
+            return
+        lo, hi, chunk = sel
+        up = self.unpacker
+        hex_str = self._hex_text(chunk)
+        ascii_str = self._ascii_text(chunk)
+
+        if self.show_decode:
+            header = "Offset: %d,  Length: %d, Bits: %d" % (lo, len(chunk), up.bit_width)
+            vals = self._decimal_values(lo, hi)
+            lines = [header, "%-8s%s" % ("Hex:", hex_str), "%-8s%s" % ("Ascii:", ascii_str),
+                     "%-8s%s" % ("Bits:", " ".join(vals))]
+        else:
+            header = "Offset: %d,  Length: %d" % (lo, len(chunk))
+            lines = [header, "%-8s%s" % ("Hex:", hex_str), "%-8s%s" % ("Ascii:", ascii_str)]
+        QApplication.clipboard().setText("\n".join(lines))
 
     def keyPressEvent(self, ev):
         if ev.matches(QKeySequence.Copy):
-            self.copy_selection()
+            self.copy_all()
         else:
             super().keyPressEvent(ev)
 
@@ -760,9 +1060,15 @@ class HexView(QAbstractScrollArea):
         if not self.sel_bytes:
             return
         menu = QMenu(self)
-        act = menu.addAction("Copy")
-        act.setShortcut(QKeySequence.Copy)
-        act.triggered.connect(self.copy_selection)
+        menu.addAction("Copy Hex").triggered.connect(self.copy_hex)
+        menu.addAction("Copy Ascii").triggered.connect(self.copy_ascii)
+        dec_act = menu.addAction("Copy Decimal")
+        dec_act.setEnabled(self.show_decode)
+        dec_act.triggered.connect(self.copy_decimal)
+        menu.addSeparator()
+        all_act = menu.addAction("Copy All")
+        all_act.setShortcut(QKeySequence.Copy)
+        all_act.triggered.connect(self.copy_all)
         gpos = ev.globalPos() if hasattr(ev, "globalPos") else ev.globalPosition().toPoint()
         getattr(menu, _QT_EXEC)(gpos)
 
@@ -1354,6 +1660,280 @@ class CollapsibleGroup(QWidget):
         self.content.setVisible(on)
 
 
+class SearchHelpDialog(QDialog):
+    """Cheat sheet for the search bar's literal and regex syntax."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Search Help")
+        self.setModal(True)
+        self.setFixedWidth(480)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(8)
+
+        html = (
+            "<p><b>Hex</b> &mdash; literal: space-separated byte values, e.g. "
+            "<code>3F 4F 5F</code> (an unspaced run like <code>3F4F5F</code> "
+            "also works). Regex: matched against a canonical "
+            "<code>\"XX XX XX ...\"</code> string (2 hex digits per byte, "
+            "single-space separated) &mdash; so <code>.</code> spans one hex "
+            "digit and a byte boundary is a space. Examples: "
+            "<code>(3F|4F|5F){1,3}</code>, <code>3F .* 4F</code>.</p>"
+
+            "<p><b>Ascii</b> &mdash; matched against the text shown in the "
+            "ASCII column (non-printable bytes render as <code>.</code>). "
+            "Literal is a plain substring match; Regex is a standard Python "
+            "regex over that text.</p>"
+
+            "<p><b>Dec</b> &mdash; matched against the <i>decoded sample "
+            "values</i> in the right-hand pane (not raw bytes), using the "
+            "current bit-width/mode settings. Literal: space or comma "
+            "separated integers, e.g. <code>16 32 48</code>. Regex: matched "
+            "against a <code>\"v v v ...\"</code> string of the formatted "
+            "values, e.g. <code>1[0-9]{2}</code>.</p>"
+
+            "<p>Enter runs the search (or advances to the next match if the "
+            "query hasn't changed). <code>|&lt;</code> <code>&lt;</code> "
+            "<code>&gt;</code> <code>&gt;|</code> jump to the first / "
+            "previous / next / last match.</p>"
+        )
+        lbl = QLabel(html)
+        lbl.setWordWrap(True)
+        root.addWidget(lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        close_btn = QPushButton("Close")
+        close_btn.setDefault(True)
+        close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(close_btn)
+        root.addLayout(btn_row)
+
+
+class _SearchEdit(QLineEdit):
+    """QLineEdit that also reports Escape, so the search bar can close on it."""
+
+    escapePressed = pyqtSignal()
+
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key_Escape:
+            self.escapePressed.emit()
+        else:
+            super().keyPressEvent(ev)
+
+
+class SearchBar(QWidget):
+    """One-row find bar: Hex/Ascii/Dec target toggle, query field, Regex
+    checkbox, VCR-style match navigation, and a Help button. Search runs on
+    Enter or a nav click, not per keystroke, so scanning a large buffer
+    doesn't stall typing."""
+
+    closed = pyqtSignal()
+    resultsChanged = pyqtSignal()
+
+    _HINTS = {
+        ("hex", False): "3F 4F 5F",
+        ("hex", True): "(3F|4F){1,3}   or   3F .* 4F",
+        ("ascii", False): "login",
+        ("ascii", True): "log.*fail",
+        ("dec", False): "16 32 48",
+        ("dec", True): "1[0-9]{2}",
+    }
+
+    def __init__(self, view, parent=None):
+        super().__init__(parent)
+        self.view = view
+        self.target = "hex"
+        self.ranges = []
+        self.cur = -1
+        self._searched = False
+        self._error = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+
+        def toggle(text, color):
+            b = QToolButton()
+            b.setText(text)
+            b.setCheckable(True)
+            b.setAutoRaise(True)
+            b.setStyleSheet(
+                "QToolButton { border-bottom: 3px solid %s; padding: 3px 8px; }"
+                "QToolButton:checked { font-weight: bold; }" % color)
+            return b
+
+        self.hex_btn = toggle("Hex", "#5b7fd1")
+        self.ascii_btn = toggle("Ascii", "#3a9d3a")
+        self.dec_btn = toggle("Dec", "#c0392b")
+        self.hex_btn.setChecked(True)
+        self._target_group = QButtonGroup(self)
+        self._target_group.setExclusive(True)
+        for b in (self.hex_btn, self.ascii_btn, self.dec_btn):
+            self._target_group.addButton(b)
+            lay.addWidget(b)
+        self._target_group.buttonClicked.connect(self._on_target_changed)
+
+        self.edit = _SearchEdit()
+        self.edit.returnPressed.connect(self._on_return)
+        self.edit.textEdited.connect(self._on_text_edited)
+        self.edit.escapePressed.connect(self.closed.emit)
+        lay.addWidget(self.edit, 1)
+
+        self.regex_cb = QCheckBox("Regex")
+        self.regex_cb.stateChanged.connect(self._on_regex_toggled)
+        lay.addWidget(self.regex_cb)
+
+        def nav(text, tip):
+            b = QToolButton()
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setAutoRaise(True)
+            lay.addWidget(b)
+            return b
+
+        self.first_btn = nav("|<", "First match")
+        self.prev_btn = nav("<", "Previous match")
+        self.next_btn = nav(">", "Next match")
+        self.last_btn = nav(">|", "Last match")
+        self.first_btn.clicked.connect(lambda: self._go(0))
+        self.prev_btn.clicked.connect(lambda: self._go(self.cur - 1))
+        self.next_btn.clicked.connect(lambda: self._go(self.cur + 1))
+        self.last_btn.clicked.connect(lambda: self._go(-1))
+
+        self.count_lbl = QLabel("")
+        self.count_lbl.setMinimumWidth(80)
+        lay.addWidget(self.count_lbl)
+
+        self.help_btn = QToolButton()
+        self.help_btn.setText("Help")
+        self.help_btn.setAutoRaise(True)
+        self.help_btn.setToolTip("Search syntax and examples")
+        self.help_btn.clicked.connect(self._on_help)
+        lay.addWidget(self.help_btn)
+
+        close_btn = QToolButton()
+        close_btn.setText("✕")
+        close_btn.setAutoRaise(True)
+        close_btn.setToolTip("Close search (Esc)")
+        close_btn.clicked.connect(self.closed.emit)
+        lay.addWidget(close_btn)
+
+        self._update_hint()
+        self._update_count()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self.edit.setFocus()
+        self.edit.selectAll()
+
+    def set_ascii_available(self, on):
+        """Hide the Ascii toggle when the ASCII column itself is hidden;
+        bounce off Hex if Ascii was the active target."""
+        self.ascii_btn.setVisible(on)
+        if not on and self.target == "ascii":
+            self.hex_btn.setChecked(True)
+            self._on_target_changed(self.hex_btn)
+
+    def set_dec_available(self, on):
+        """Hide the Dec toggle when the decoded-values column itself is
+        hidden (bits == 0); bounce off Hex if Dec was the active target."""
+        self.dec_btn.setVisible(on)
+        if not on and self.target == "dec":
+            self.hex_btn.setChecked(True)
+            self._on_target_changed(self.hex_btn)
+
+    def reset(self):
+        """Called when a new file is loaded — old byte-offset matches no
+        longer apply."""
+        self._clear_results()
+
+    def status_text(self):
+        return self.count_lbl.text()
+
+    # -- internals -----------------------------------------------------
+
+    def _on_target_changed(self, button):
+        self.target = {self.hex_btn: "hex", self.ascii_btn: "ascii",
+                        self.dec_btn: "dec"}[button]
+        self._update_hint()
+        self._clear_results()
+
+    def _on_regex_toggled(self, *_):
+        self._update_hint()
+        self._clear_results()
+
+    def _on_text_edited(self, *_):
+        self._clear_results()
+
+    def _update_hint(self):
+        self.edit.setPlaceholderText(self._HINTS[(self.target, self.regex_cb.isChecked())])
+
+    def _clear_results(self):
+        self.ranges = []
+        self.cur = -1
+        self._searched = False
+        self._error = None
+        self.view.set_search_ranges([])
+        self._update_count()
+        self.resultsChanged.emit()
+
+    def _run_search(self):
+        data = self.view.data
+        query = self.edit.text()
+        use_regex = self.regex_cb.isChecked()
+        self.ranges = []
+        self._error = None
+        if data and query:
+            try:
+                if self.target == "hex":
+                    self.ranges = search_hex(data, query, use_regex)
+                elif self.target == "ascii":
+                    self.ranges = search_ascii(data, query, use_regex)
+                else:
+                    self.ranges = search_decimal(data, self.view.unpacker, query, use_regex)
+            except (ValueError, re.error) as e:
+                self._error = str(e)
+        self.cur = -1
+        self._searched = True
+        self.view.set_search_ranges(self.ranges)
+        self._update_count()
+        self.resultsChanged.emit()
+
+    def _on_return(self):
+        self._go(0 if self.cur < 0 else self.cur + 1)
+
+    def _go(self, index):
+        if not self.ranges:
+            self._run_search()
+        if not self.ranges:
+            return
+        self.cur = index % len(self.ranges)
+        self.view.goto_search(self.cur)
+        self._update_count()
+        self.resultsChanged.emit()
+
+    def _update_count(self):
+        if not self.edit.text():
+            text = ""
+        elif self._error:
+            text = "Error: %s" % self._error
+        elif not self._searched:
+            text = ""
+        elif not self.ranges:
+            text = "0 matches"
+        else:
+            text = "%d of %d" % ((self.cur + 1) if self.cur >= 0 else 1, len(self.ranges))
+        self.count_lbl.setText(text)
+        enabled = bool(self.ranges)
+        for b in (self.first_btn, self.prev_btn, self.next_btn, self.last_btn):
+            b.setEnabled(enabled)
+
+    def _on_help(self):
+        getattr(SearchHelpDialog(self), _QT_EXEC)()
+
+
 # ---------------------------------------------------------------------------
 # Main window
 # ---------------------------------------------------------------------------
@@ -1382,12 +1962,21 @@ class MainWindow(QMainWindow):
                                      samples_per_group, bit_order, signed,
                                      target_bytes)
 
+        self.search_bar = SearchBar(self.view)
+        self.search_bar.setVisible(False)
+        self.search_bar.closed.connect(self._on_search_closed)
+        self.search_bar.resultsChanged.connect(self._update_status)
+
         central = QWidget()
         lay = QVBoxLayout(central)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.addWidget(ctrl)
+        lay.addWidget(self.search_bar)
         lay.addWidget(self.view, 1)
         self.setCentralWidget(central)
+
+        self._search_shortcut = QShortcut(QKeySequence("Ctrl+F"), self)
+        self._search_shortcut.activated.connect(self._on_search_shortcut)
 
         self.status = self.statusBar()
         self._apply_config()
@@ -1412,8 +2001,9 @@ class MainWindow(QMainWindow):
         # -- Bits group: Bits, Mode (+ grouped-mode extras) --------------
         sep()
         bits_grp = CollapsibleGroup("Bits")
-        self.bits_sb = QSpinBox(); self.bits_sb.setRange(1, 64)
+        self.bits_sb = QSpinBox(); self.bits_sb.setRange(0, 64)
         self.bits_sb.setValue(bit_width)
+        self.bits_sb.setToolTip("Bits per sample (0 hides the decoded-values panel)")
         self.bits_sb.valueChanged.connect(self._apply_config)
         bits_grp.add_widget(self.bits_sb)
 
@@ -1477,6 +2067,13 @@ class MainWindow(QMainWindow):
         self.image_btn.clicked.connect(self._on_image)
         h.addWidget(self.image_btn)
 
+        sep()
+        self.search_btn = QPushButton("Search")
+        self.search_btn.setCheckable(True)
+        self.search_btn.setToolTip("Find hex bytes, ASCII text, or decoded values (Ctrl+F)")
+        self.search_btn.clicked.connect(self._on_toggle_search)
+        h.addWidget(self.search_btn)
+
         h.addStretch(1)
 
         self.theme_btn = QPushButton("◑")   # ◑ half-black/half-white circle
@@ -1518,6 +2115,20 @@ class MainWindow(QMainWindow):
     def _on_about(self):
         getattr(AboutDialog(self), _QT_EXEC)()
 
+    def _on_toggle_search(self):
+        self.search_bar.setVisible(self.search_btn.isChecked())
+
+    def _on_search_shortcut(self):
+        self.search_btn.setChecked(True)
+        self.search_bar.setVisible(True)
+        self.search_bar.edit.setFocus()
+        self.search_bar.edit.selectAll()
+
+    def _on_search_closed(self):
+        self.search_btn.setChecked(False)
+        self.search_bar.setVisible(False)
+        self._update_status()
+
     def _on_toggle_theme(self):
         """Flip light/dark. The button's own glyph never changes — only the
         app's colors do — per the request that drove this feature."""
@@ -1546,7 +2157,10 @@ class MainWindow(QMainWindow):
         )
         self.view.set_hex_decode(self.disp_cb.currentText() == "hex")
         self.view.set_show_ascii(self.ascii_cb.isChecked())
+        self.view.set_show_decode(self.bits_sb.value() > 0)
         self.view.set_unpacker(up, target_bytes=int(self.bpr_cb.currentText()))
+        self.search_bar.set_ascii_available(self.ascii_cb.isChecked())
+        self.search_bar.set_dec_available(self.bits_sb.value() > 0)
         self._update_status()
 
     def _on_open(self):
@@ -1562,16 +2176,23 @@ class MainWindow(QMainWindow):
             self.status.showMessage("Error: %s" % e)
             return
         self.view.set_data(data)
+        self.search_bar.reset()
         self._path = path
         self.setWindowTitle("bit-viewer %s — %s" % (VERSION, os.path.basename(path)))
         self._update_status()
 
     def _update_status(self, *_):
         v = self.view
-        base = ("%d bytes   %d bytes/row   %d samples/row"
-                % (len(v.data), v.bytes_per_row, v.samples_per_row))
+        parts = ["%d bytes   %d bytes/row   %d samples/row"
+                 % (len(v.data), v.bytes_per_row, v.samples_per_row)]
         sel = v.selection_info()
-        self.status.showMessage(base + ("    |    " + sel if sel else ""))
+        if sel:
+            parts.append(sel)
+        if self.search_bar.isVisible():
+            search_info = self.search_bar.status_text()
+            if search_info:
+                parts.append(search_info)
+        self.status.showMessage("    |    ".join(parts))
 
 
 # ---------------------------------------------------------------------------

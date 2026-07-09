@@ -3,7 +3,7 @@
     <td>
       <!-- VERSION -->v6.07.04<br>
       <!-- DATE -->07-Jul-2026<br>
-      macOS &nbsp;|&nbsp; Windows &nbsp;|&nbsp; Linux<br>
+      macOS  |  Windows  |  Linux<br>
       <a href="https://landenlabs.com">Home</a>
     </td>
     <td>
@@ -18,11 +18,16 @@
 
 # bit-viewer
 
-A Qt GUI hex viewer for binary data with a configurable bit-packing decode pane.
-The left pane shows a classic hex dump (offset + hex bytes + optional ASCII); the
+A Python Qt GUI hex viewer for binary data with a configurable bit-packing decode pane.  The left pane shows a classic hex dump (offset + hex bytes + optional ASCII). The
 right pane decodes the same bytes as configurable bit-packed samples (continuous,
-grouped/padded, or native 8-bit), displayed as hex or decimal. An optional image
-viewer renders decoded samples as a rainbow-palette PNG.
+grouped/padded, or native 8-bit), displayed as hex or decimal.
+
+The main purpose of this viewer is to explore how binary data may be packed from a sequence of bit fields, such as values encoded into 9 bits per sample in a continuous stream. Using the "Bits" and "Modes" configuration, you can adjust what is displayed on the right pane.
+
+The right pane can be viewed as a rainbow image from the offset or as a histogram.
+
+Right click and drag will select region under cursor, with option to copy the left, middle or right pane data.
+
 
 **By [LanDen Labs](https://github.com/landenlabs) (2026)**
 
@@ -34,13 +39,30 @@ viewer renders decoded samples as a rainbow-palette PNG.
 
 <img src="screens/command-line.png" alt="bit-viewer --help output" width="800">
 
+
+---
+**Main viewer with 2D color image**
+
+<img src="screens/main-image.png" alt="bit-viewer main window with a 2D rainbow-palette color image of decoded samples" width="800">
+
+***Image viewer***
+
+Pressing the image button opens a dialog to control how to use the data to generate a rainow image or histogram. The data is extracted from the right pane using the bit decoded values starting at the click offset. The auto-scale checkbox will spread the data value range over the internal color palette.
+
+The dialog is not modal, so you can open multiple "image" dialogs.  If the "single viewer" checkbox is selected, pressing image or clicking a new offset will update the single viewer.  If the image data does not use all of the available data, the left and right arrow will move through the data to show the next region as an image.  When single-viewer is enabled, the main hex viewer will scroll to the new position as well.  The same region can be displayed as a histogram.
+
+<img src="screens/view-image.png" alt="bit-viewer --help output" width="600">
+
+
 **Main viewer with 2D histogram image**
 
 <img src="screens/main-histogram.png" alt="bit-viewer main window with a 2D histogram image of decoded samples" width="800">
 
-**Main viewer with 2D color image**
 
-<img src="screens/main-image.png" alt="bit-viewer main window with a 2D rainbow-palette color image of decoded samples" width="800">
+---
+Main viewer with active search.  You can search either of the 3 panes using hex, ascii or decimal values or using regular expression.  The VCR controls let you advance through the matches.
+
+![](screens/main-search.png)
 
 ---
 
@@ -67,9 +89,6 @@ viewer renders decoded samples as a rainbow-palette PNG.
 - **Headless mode.** `--dump N` prints the first N decoded samples to stdout without
   opening the GUI.
 - **Self-test mode.** `--selftest` verifies the unpacker against known bit-pack encodings.
-- **App icon.** `icon.png` shows in the window title bar, the macOS Dock / Windows taskbar
-  while running, and the About dialog. Release builds bake it into the binary itself
-  (`icon.icns` on macOS, `icon.ico` on Windows).
 - **PyQt5 / PyQt6 compatible.** Tries PyQt5 first, falls back to PyQt6 automatically.
 - **Standard CLI.** `--version`, `--help`, clean Ctrl-C handling, full traceback on error.
 
@@ -161,19 +180,19 @@ python bit-viewer.py --selftest
 
 ### CLI flags
 
-| Flag | Purpose |
-| ---- | ------- |
-| `--mode` | `native` / `continuous` / `grouped` (prefix ok) |
-| `--bits` | Bit width per sample (default: 9) |
-| `--group-bytes` | Bytes per group in grouped mode (default: 3) |
-| `--samples-per-group` | Samples per group in grouped mode (default: 2) |
-| `--order` | `msb` or `lsb` bit order (default: msb) |
-| `--signed` | Treat samples as two's-complement signed |
-| `--bytes-per-row` | Target bytes/row in the hex pane (default: 16) |
-| `--dump N` | Headless: print first N decoded samples and exit |
-| `--selftest` | Run unpacker self-tests and exit |
-| `--version` | Print version and exit |
-| `--help` | Show full usage and examples |
+| Flag                  | Purpose                                          |
+| --------------------- | ------------------------------------------------ |
+| `--mode`              | `native` / `continuous` / `grouped` (prefix ok)  |
+| `--bits`              | Bit width per sample (default: 9)                |
+| `--group-bytes`       | Bytes per group in grouped mode (default: 3)     |
+| `--samples-per-group` | Samples per group in grouped mode (default: 2)   |
+| `--order`             | `msb` or `lsb` bit order (default: msb)          |
+| `--signed`            | Treat samples as two's-complement signed         |
+| `--bytes-per-row`     | Target bytes/row in the hex pane (default: 16)   |
+| `--dump N`            | Headless: print first N decoded samples and exit |
+| `--selftest`          | Run unpacker self-tests and exit                 |
+| `--version`           | Print version and exit                           |
+| `--help`              | Show full usage and examples                     |
 
 ---
 
@@ -188,6 +207,9 @@ bit-viewer/
 ├── icon.png                    # App icon: title bar, Dock/taskbar, About dialog, README
 ├── icon.icns                   # App icon baked into the macOS release build
 ├── icon.ico                    # App icon baked into the Windows release build
+├── make-icons.bash             # Regenerate icon.icns/icon.ico from icon.png (macOS/Linux)
+├── make-icons.ps1              # Regenerate icon.icns/icon.ico from icon.png (Windows)
+├── make_icons.py               #   shared Pillow-based generator used by both
 ├── requirements.txt
 ├── README.md
 ├── LICENSE
