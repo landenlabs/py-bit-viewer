@@ -19,7 +19,17 @@ import re
 import math
 import argparse
 import traceback
+import warnings
 from datetime import datetime
+from urllib.parse import urlparse
+
+warnings.filterwarnings("ignore", message=".*urllib3 v2 only supports OpenSSL.*")
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
 
 from version import __version__
 
@@ -111,6 +121,34 @@ def app_icon():
     """QIcon for icon.png, or a null QIcon if the resource is missing."""
     path = resource_path("icon.png")
     return QIcon(path) if os.path.isfile(path) else QIcon()
+
+
+# ---------------------------------------------------------------------------
+# Data loading helpers (local file or http(s) URL)
+# ---------------------------------------------------------------------------
+
+def is_url(source):
+    return urlparse(source).scheme in ('http', 'https')
+
+
+def load_bytes(source):
+    """Read the full contents of a local file path or an http(s) URL."""
+    if is_url(source):
+        if not HAS_REQUESTS:
+            raise RuntimeError("requests not installed — run: pip install requests")
+        resp = requests.get(source, headers={"User-Agent": "bit-viewer.py", "accept": "*/*"})
+        resp.raise_for_status()
+        return resp.content
+    with open(source, "rb") as fh:
+        return fh.read()
+
+
+def _display_name(path):
+    """Short label for a title bar: basename, with a URL's query/fragment
+    stripped first so it doesn't leak into the displayed name."""
+    if is_url(path):
+        return os.path.basename(urlparse(path).path) or path
+    return os.path.basename(path)
 
 
 # ---------------------------------------------------------------------------
@@ -1293,7 +1331,7 @@ class ImageDialog(QDialog):
         path = getattr(self.owner, "_path", None) if self.owner is not None else None
         if not path:
             return "(no file)"
-        name = os.path.basename(path)
+        name = _display_name(path)
         return name if len(name) <= 40 else name[:37] + "…"
 
     def _update_title(self):
@@ -1995,6 +2033,11 @@ class MainWindow(QMainWindow):
         open_btn.clicked.connect(self._on_open)
         h.addWidget(open_btn)
 
+        self.source_edit = QLineEdit()
+        self.source_edit.setPlaceholderText("Enter file path or https:// URL then press Enter")
+        self.source_edit.returnPressed.connect(self._on_load_source)
+        h.addWidget(self.source_edit, 1)
+
         def sep():
             f = QFrame(); f.setFrameShape(QFrame.VLine); h.addWidget(f)
 
@@ -2166,19 +2209,25 @@ class MainWindow(QMainWindow):
     def _on_open(self):
         path, _ = QFileDialog.getOpenFileName(self, "Open binary file")
         if path:
+            self.source_edit.setText(path)
             self.load_file(path)
+
+    def _on_load_source(self):
+        src = self.source_edit.text().strip()
+        if src:
+            self.load_file(src)
 
     def load_file(self, path):
         try:
-            with open(path, "rb") as fh:
-                data = fh.read()
-        except OSError as e:
+            data = load_bytes(path)
+        except Exception as e:
             self.status.showMessage("Error: %s" % e)
             return
         self.view.set_data(data)
         self.search_bar.reset()
         self._path = path
-        self.setWindowTitle("bit-viewer %s — %s" % (VERSION, os.path.basename(path)))
+        self.source_edit.setText(path)
+        self.setWindowTitle("bit-viewer %s — %s" % (VERSION, _display_name(path)))
         self._update_status()
 
     def _update_status(self, *_):
@@ -2201,8 +2250,7 @@ class MainWindow(QMainWindow):
 
 def dump_samples(args):
     """Print the first N decoded samples to stdout (no GUI)."""
-    with open(args.input, "rb") as fh:
-        data = fh.read()
+    data = load_bytes(args.input)
     up = BitUnpacker(mode=args.mode, bit_width=args.bits,
                      group_bytes=args.group_bytes,
                      samples_per_group=args.samples_per_group,
@@ -2305,9 +2353,9 @@ def main():
     parser.add_argument("--version", "-V", action="version",
                         version="bit-viewer %s" % VERSION)
     parser.add_argument("input_arg", nargs="?", metavar="input",
-                        help="binary file to open (positional; overridden by --input)")
+                        help="binary file or https:// URL to open (positional; overridden by --input)")
     parser.add_argument("--input", "--in", "-i", dest="input", default=None,
-                        help="binary file to open")
+                        help="binary file or https:// URL to open")
     parser.add_argument("--mode", type=_mode_arg, default="continuous",
                         help="native | continuous | grouped (prefix ok)")
     parser.add_argument("--bits", type=int, default=9, help="bit width per sample")
