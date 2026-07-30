@@ -41,12 +41,14 @@ try:
         QLabel, QPushButton, QSpinBox, QComboBox, QCheckBox, QFileDialog,
         QAbstractScrollArea, QSizePolicy, QFrame, QDialog, QLineEdit,
         QScrollArea, QFormLayout, QToolTip, QToolButton, QMenu,
-        QButtonGroup, QShortcut,
+        QButtonGroup, QShortcut, QTableWidget, QTableWidgetItem, QHeaderView,
+        QAbstractItemView, QSlider, QAbstractSpinBox,
     )
-    from PyQt5.QtCore import Qt, pyqtSignal, QRect
+    from PyQt5.QtCore import Qt, pyqtSignal, QRect, QPoint, QRegularExpression
     from PyQt5.QtGui import (
         QFont, QFontMetrics, QPainter, QColor, QPen, QImage, QPixmap,
         QIntValidator, QCursor, QIcon, QKeySequence, QPalette,
+        QRegularExpressionValidator,
     )
 except ImportError:
     try:
@@ -55,12 +57,14 @@ except ImportError:
             QLabel, QPushButton, QSpinBox, QComboBox, QCheckBox, QFileDialog,
             QAbstractScrollArea, QSizePolicy, QFrame, QDialog, QLineEdit,
             QScrollArea, QFormLayout, QToolTip, QToolButton, QMenu,
-            QButtonGroup,
+            QButtonGroup, QTableWidget, QTableWidgetItem, QHeaderView,
+            QAbstractItemView, QSlider, QAbstractSpinBox,
         )
-        from PyQt6.QtCore import Qt, pyqtSignal, QRect
+        from PyQt6.QtCore import Qt, pyqtSignal, QRect, QPoint, QRegularExpression
         from PyQt6.QtGui import (
             QFont, QFontMetrics, QPainter, QColor, QPen, QImage, QPixmap,
             QIntValidator, QCursor, QIcon, QKeySequence, QPalette, QShortcut,
+            QRegularExpressionValidator,
         )
         # PyQt6 renamed enums — wire compat aliases onto the Qt/class objects
         Qt.AlignLeft            = Qt.AlignmentFlag.AlignLeft
@@ -73,13 +77,26 @@ except ImportError:
         Qt.ScrollBarAlwaysOff   = Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         Qt.KeepAspectRatio      = Qt.AspectRatioMode.KeepAspectRatio
         Qt.FastTransformation   = Qt.TransformationMode.FastTransformation
+        Qt.Horizontal           = Qt.Orientation.Horizontal
+        Qt.transparent          = Qt.GlobalColor.transparent
+        Qt.black                = Qt.GlobalColor.black
+        Qt.white                = Qt.GlobalColor.white
+        Qt.ItemIsEditable       = Qt.ItemFlag.ItemIsEditable
         QSizePolicy.Expanding   = QSizePolicy.Policy.Expanding
         QSizePolicy.Fixed       = QSizePolicy.Policy.Fixed
         QFrame.VLine            = QFrame.Shape.VLine
+        QFrame.StyledPanel      = QFrame.Shape.StyledPanel
         QImage.Format_Indexed8  = QImage.Format.Format_Indexed8
         QImage.Format_RGBA8888  = QImage.Format.Format_RGBA8888
+        QImage.Format_ARGB32    = QImage.Format.Format_ARGB32
         QKeySequence.Copy       = QKeySequence.StandardKey.Copy
         Qt.Key_Escape           = Qt.Key.Key_Escape
+        QPainter.Antialiasing   = QPainter.RenderHint.Antialiasing
+        QAbstractItemView.SelectRows    = QAbstractItemView.SelectionBehavior.SelectRows
+        QAbstractItemView.DoubleClicked = QAbstractItemView.EditTrigger.DoubleClicked
+        QHeaderView.ResizeToContents    = QHeaderView.ResizeMode.ResizeToContents
+        QHeaderView.Fixed               = QHeaderView.ResizeMode.Fixed
+        QAbstractSpinBox.NoButtons      = QAbstractSpinBox.ButtonSymbols.NoButtons
         QPalette.Window          = QPalette.ColorRole.Window
         QPalette.WindowText      = QPalette.ColorRole.WindowText
         QPalette.Base            = QPalette.ColorRole.Base
@@ -1200,6 +1217,379 @@ class ImageCanvas(QWidget):
             self.clicked.emit(x, y)
 
 
+# ---------------------------------------------------------------------------
+# Color palette + mixer (adapted from view-grid.py) — the Image dialog's
+# "Colors" button opens these in a floating ColorsDialog to edit the
+# palette used to render the image.
+# ---------------------------------------------------------------------------
+
+class _ColoredHeader(QHeaderView):
+    """QHeaderView that paints R/G/B column labels in red/green/blue."""
+    _COL_COLORS = {1: QColor(210, 50, 50), 2: QColor(30, 160, 50), 3: QColor(50, 90, 220)}
+    _COL_LABELS = {1: "R", 2: "G", 3: "B"}
+
+    def __init__(self, parent=None):
+        super().__init__(Qt.Horizontal, parent)
+
+    def paintSection(self, painter, rect, logicalIndex):
+        super().paintSection(painter, rect, logicalIndex)
+        if logicalIndex in self._COL_COLORS:
+            painter.save()
+            painter.setPen(self._COL_COLORS[logicalIndex])
+            painter.drawText(rect, Qt.AlignCenter, self._COL_LABELS[logicalIndex])
+            painter.restore()
+
+
+class ChannelRow(QWidget):
+    """Label + slider + decimal spinbox + hex field for one 0-255 channel."""
+
+    valueChanged = pyqtSignal(int)
+
+    def __init__(self, label, parent=None):
+        super().__init__(parent)
+        self._guard = False
+
+        lbl = QLabel(label)
+        lbl.setFixedWidth(16)
+
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.setRange(0, 255)
+
+        self.spin = QSpinBox()
+        self.spin.setRange(0, 255)
+        self.spin.setFixedWidth(55)
+        self.spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
+
+        self.hex = QLineEdit()
+        self.hex.setFixedWidth(40)
+        self.hex.setMaxLength(2)
+        self.hex.setValidator(
+            QRegularExpressionValidator(QRegularExpression("[0-9A-Fa-f]{1,2}")))
+        self.hex.setPlaceholderText("hex")
+
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(lbl)
+        h.addWidget(self.slider)
+        h.addWidget(self.spin)
+        h.addWidget(QLabel("0x"))
+        h.addWidget(self.hex)
+
+        self.slider.valueChanged.connect(self._from_slider)
+        self.spin.valueChanged.connect(self._from_spin)
+        self.hex.editingFinished.connect(self._from_hex)
+        self.setValue(0)
+
+    def setValue(self, v):
+        v = max(0, min(255, int(v)))
+        self._guard = True
+        self.slider.setValue(v)
+        self.spin.setValue(v)
+        self.hex.setText("%02X" % v)
+        self._guard = False
+
+    def _from_slider(self, v):
+        if not self._guard:
+            self.setValue(v)
+            self.valueChanged.emit(v)
+
+    def _from_spin(self, v):
+        if not self._guard:
+            self.setValue(v)
+            self.valueChanged.emit(v)
+
+    def _from_hex(self):
+        if self._guard:
+            return
+        try:
+            v = int(self.hex.text().strip() or "0", 16)
+        except ValueError:
+            v = self.spin.value()
+        self.setValue(v)
+        self.valueChanged.emit(v)
+
+
+class ColorWheel(QWidget):
+    """Hue/saturation wheel. Click or drag to pick H+S (value fixed at 1)."""
+
+    colorPicked = pyqtSignal(QColor)
+
+    def __init__(self, size=180, parent=None):
+        super().__init__(parent)
+        self._size = size
+        self.setFixedSize(size, size)
+        self._wheel = self._render_wheel(size)
+        self._marker = None
+
+    @staticmethod
+    def _render_wheel(size):
+        img = QImage(size, size, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        cx = cy = size / 2.0
+        r = size / 2.0 - 1
+        for y in range(size):
+            for x in range(size):
+                dx, dy = x - cx, y - cy
+                dist = math.hypot(dx, dy)
+                if dist > r:
+                    continue
+                angle = math.degrees(math.atan2(-dy, dx))
+                if angle < 0:
+                    angle += 360
+                img.setPixelColor(x, y, QColor.fromHsvF(angle / 360.0, dist / r, 1.0))
+        return QPixmap.fromImage(img)
+
+    def setColor(self, color):
+        h, s, _, _ = color.getHsvF()
+        if h < 0:
+            h = 0.0
+        r = self._size / 2.0 - 1
+        cx = cy = self._size / 2.0
+        angle = h * 2 * math.pi
+        self._marker = (cx + s * r * math.cos(angle), cy - s * r * math.sin(angle))
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.drawPixmap(0, 0, self._wheel)
+        if self._marker is not None:
+            x, y = self._marker
+            p.setPen(QPen(Qt.black, 2))
+            p.drawEllipse(QPoint(int(x), int(y)), 6, 6)
+            p.setPen(QPen(Qt.white, 1))
+            p.drawEllipse(QPoint(int(x), int(y)), 6, 6)
+
+    def mousePressEvent(self, event):
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        self._pick(float(pos.x()), float(pos.y()))
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            pos = event.position() if hasattr(event, "position") else event.pos()
+            self._pick(float(pos.x()), float(pos.y()))
+
+    def _pick(self, x, y):
+        cx = cy = self._size / 2.0
+        r = self._size / 2.0 - 1
+        dx, dy = x - cx, y - cy
+        dist = math.hypot(dx, dy)
+        if dist > r:
+            dx, dy = dx * r / dist, dy * r / dist
+            dist = r
+        angle = math.degrees(math.atan2(-dy, dx))
+        if angle < 0:
+            angle += 360
+        self._marker = (cx + dx, cy + dy)
+        self.update()
+        self.colorPicked.emit(QColor.fromHsvF(angle / 360.0, dist / r, 1.0))
+
+
+class ColorWheelPanel(QFrame):
+    """Self-contained color mixer: hue/sat wheel + RGBA channel sliders."""
+
+    colorChanged = pyqtSignal(QColor)   # emitted on any user-driven color change
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.StyledPanel)
+        vbox = QVBoxLayout(self)
+        vbox.setContentsMargins(4, 4, 4, 4)
+        vbox.setSpacing(4)
+
+        self.wheel = ColorWheel(size=180)
+        vbox.addWidget(self.wheel, alignment=Qt.AlignCenter)
+
+        self.r_row = ChannelRow("R")
+        self.g_row = ChannelRow("G")
+        self.b_row = ChannelRow("B")
+        self.a_row = ChannelRow("A")
+        for ch in (self.r_row, self.g_row, self.b_row, self.a_row):
+            vbox.addWidget(ch)
+        vbox.addStretch()
+
+        self._color = QColor(255, 0, 0, 255)
+        self._guard = False
+        self.wheel.colorPicked.connect(self._from_wheel)
+        self.r_row.valueChanged.connect(self._from_channels)
+        self.g_row.valueChanged.connect(self._from_channels)
+        self.b_row.valueChanged.connect(self._from_channels)
+        self.a_row.valueChanged.connect(self._from_channels)
+        self._apply(self._color, "init")
+
+    def _apply(self, color, source):
+        self._color = QColor(color)
+        self._guard = True
+        if source != "channels":
+            self.r_row.setValue(color.red())
+            self.g_row.setValue(color.green())
+            self.b_row.setValue(color.blue())
+            self.a_row.setValue(color.alpha())
+        if source != "wheel":
+            self.wheel.setColor(color)
+        self._guard = False
+        if source not in ("init", "external"):
+            self.colorChanged.emit(self._color)
+
+    def set_color(self, color):
+        """Update displayed color without emitting colorChanged (no feedback loop)."""
+        self._apply(color, "external")
+
+    def _from_wheel(self, c):
+        if not self._guard:
+            c.setAlpha(self._color.alpha())
+            self._apply(c, "wheel")
+
+    def _from_channels(self, _):
+        if not self._guard:
+            self._apply(
+                QColor(self.r_row.spin.value(), self.g_row.spin.value(),
+                       self.b_row.spin.value(), self.a_row.spin.value()),
+                "channels")
+
+
+class PaletteTable(QTableWidget):
+    """Editable table of [R, G, B, A] palette entries, one row per color."""
+
+    rowSelected = pyqtSignal(list)   # [R, G, B, A] of the clicked/selected row
+
+    def __init__(self, parent=None):
+        super().__init__(0, 6, parent)
+        self.setHorizontalHeaderLabels(["#", "R", "G", "B", "A", "Color"])
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setEditTriggers(QAbstractItemView.DoubleClicked)
+        hdr = _ColoredHeader(self)
+        self.setHorizontalHeader(hdr)
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        # Fixed width = exactly 4 digit characters wide (0-255 only needs 3)
+        _digit_w = self.fontMetrics().horizontalAdvance("0000") + 8
+        for col in (1, 2, 3, 4):
+            hdr.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.setColumnWidth(col, _digit_w)
+        hdr.setSectionResizeMode(5, QHeaderView.Fixed)
+        self.setColumnWidth(5, 38)
+        self.verticalHeader().setVisible(False)
+        self.itemSelectionChanged.connect(self._on_selection_changed)
+
+    def _on_selection_changed(self):
+        row = self.currentRow()
+        if row < 0:
+            return
+        rgba = self._get_row_rgba(row)
+        if rgba:
+            self.rowSelected.emit(rgba)
+
+    def _get_row_rgba(self, row):
+        try:
+            return [int(self.item(row, c).text()) for c in (1, 2, 3, 4)]
+        except (ValueError, AttributeError):
+            return None
+
+    def load_palette(self, palette):
+        self.blockSignals(True)
+        self.setRowCount(0)
+        for i, entry in enumerate(palette):
+            r, g, b = entry[0], entry[1], entry[2]
+            a = entry[3] if len(entry) > 3 else 255
+            self.insertRow(i)
+            num = QTableWidgetItem(str(i))
+            num.setFlags(num.flags() & ~Qt.ItemIsEditable)
+            self.setItem(i, 0, num)
+            self.setItem(i, 1, QTableWidgetItem(str(r)))
+            self.setItem(i, 2, QTableWidgetItem(str(g)))
+            self.setItem(i, 3, QTableWidgetItem(str(b)))
+            self.setItem(i, 4, QTableWidgetItem(str(a)))
+            self._put_swatch(i, r, g, b, a)
+            self.setRowHeight(i, 22)
+        self.blockSignals(False)
+
+    def _put_swatch(self, row, r, g, b, a):
+        lbl = QLabel()
+        lbl.setFixedSize(30, 18)
+        pm = QPixmap(30, 18)
+        pm.fill(QColor(r, g, b, a))
+        lbl.setPixmap(pm)
+        lbl.setAlignment(Qt.AlignCenter)
+        self.setCellWidget(row, 5, lbl)
+
+    def refresh_swatch(self, row):
+        try:
+            r = max(0, min(255, int(self.item(row, 1).text())))
+            g = max(0, min(255, int(self.item(row, 2).text())))
+            b = max(0, min(255, int(self.item(row, 3).text())))
+            a = max(0, min(255, int(self.item(row, 4).text())))
+        except (ValueError, AttributeError, TypeError):
+            return None
+        self._put_swatch(row, r, g, b, a)
+        return [r, g, b, a]
+
+    def get_palette(self):
+        out = []
+        for row in range(self.rowCount()):
+            try:
+                out.append([int(self.item(row, c).text()) for c in (1, 2, 3, 4)])
+            except (ValueError, AttributeError):
+                out.append([0, 0, 0, 255])
+        return out
+
+
+class ColorsDialog(QDialog):
+    """Palette table + hue/sat color mixer.
+
+    Edits (typed into the table or picked in the mixer) update the owning
+    ImageDialog's render palette and trigger a redraw immediately."""
+
+    def __init__(self, image_dialog, parent=None):
+        super().__init__(parent)
+        self.image_dialog = image_dialog
+        self.setWindowTitle("Colors")
+        self.resize(560, 480)
+
+        lay = QHBoxLayout(self)
+
+        self.table = PaletteTable()
+        self.table.load_palette(image_dialog._palette)
+        self.table.rowSelected.connect(self._on_row_selected)
+        self.table.itemChanged.connect(self._on_item_changed)
+        lay.addWidget(self.table, 1)
+
+        self.mixer = ColorWheelPanel()
+        self.mixer.colorChanged.connect(self._on_mixer_changed)
+        lay.addWidget(self.mixer)
+
+        if self.table.rowCount():
+            self.table.selectRow(0)
+
+    def _on_row_selected(self, rgba):
+        r, g, b, a = rgba
+        self.mixer.set_color(QColor(r, g, b, a))
+
+    def _on_item_changed(self, item):
+        if self.table.refresh_swatch(item.row()) is not None:
+            self._apply_palette()
+
+    def _on_mixer_changed(self, color):
+        row = self.table.currentRow()
+        if row < 0:
+            return
+        self.table.blockSignals(True)
+        self.table.item(row, 1).setText(str(color.red()))
+        self.table.item(row, 2).setText(str(color.green()))
+        self.table.item(row, 3).setText(str(color.blue()))
+        self.table.item(row, 4).setText(str(color.alpha()))
+        self.table._put_swatch(row, color.red(), color.green(), color.blue(), color.alpha())
+        self.table.blockSignals(False)
+        self._apply_palette()
+
+    def _apply_palette(self):
+        self.image_dialog.set_palette(self.table.get_palette())
+
+    def closeEvent(self, ev):
+        if self.image_dialog._colors_dialog is self:
+            self.image_dialog._colors_dialog = None
+        super().closeEvent(ev)
+
+
 class ImageDialog(QDialog):
     """Render a W x H block of decoded samples as an 8-bit indexed PNG image."""
 
@@ -1211,6 +1601,7 @@ class ImageDialog(QDialog):
         self._palette = rainbow_palette(256)
         self._buf = None   # keep QImage backing bytes alive
         self._img = None
+        self._colors_dialog = None   # the floating palette/mixer dialog, if open
 
         # Remembered defaults (persist across dialogs while the program runs)
         s = owner.img_settings if owner is not None else {}
@@ -1317,9 +1708,17 @@ class ImageDialog(QDialog):
             "Show a histogram of the decoded sample values instead of the image.")
         self.hist_cb.stateChanged.connect(self.draw)
         bottom.addWidget(self.hist_cb, 1)
+
+        self.colors_btn = QPushButton("Colors")
+        self.colors_btn.setToolTip(
+            "Open the palette table and color mixer used to render the image.")
+        self.colors_btn.clicked.connect(self._on_colors)
+        bottom.addWidget(self.colors_btn)
+
         save = QPushButton("Save PNG…")
+        save.setStyleSheet("padding-left: 6px; padding-right: 6px;")
         save.clicked.connect(self.save_png)
-        bottom.addWidget(save, 1)
+        bottom.addWidget(save)
         lay.addLayout(bottom)
 
         self._update_title()
@@ -1367,7 +1766,21 @@ class ImageDialog(QDialog):
     def closeEvent(self, ev):
         if self.owner is not None and self.owner._img_dialog is self:
             self.owner.register_single_dialog(None)
+        if self._colors_dialog is not None:
+            self._colors_dialog.close()
         super().closeEvent(ev)
+
+    def _on_colors(self):
+        if self._colors_dialog is None:
+            self._colors_dialog = ColorsDialog(self, self)
+        self._colors_dialog.show()
+        self._colors_dialog.raise_()
+        self._colors_dialog.activateWindow()
+
+    def set_palette(self, palette):
+        """Install a new render palette (from the Colors dialog) and redraw."""
+        self._palette = palette
+        self.draw()
 
     def _make_image(self, w, h, offset, autoscale, skip=0):
         up = self.view.unpacker
@@ -1387,7 +1800,7 @@ class ImageDialog(QDialog):
             idx = (v - vmin) * 255 // span
             buf[(i // w) * bpl + (i % w)] = 0 if idx < 0 else (255 if idx > 255 else idx)
         img = QImage(bytes(buf), w, h, bpl, QImage.Format_Indexed8)
-        img.setColorTable([QColor(r, g, b).rgb() for (r, g, b) in self._palette])
+        img.setColorTable([QColor(int(e[0]), int(e[1]), int(e[2])).rgb() for e in self._palette])
         return img, buf, start, n, vmin, vmax, end, values
 
     def _make_histogram(self, values):
