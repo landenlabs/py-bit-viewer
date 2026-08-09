@@ -31,7 +31,7 @@ try:
 except ImportError:
     HAS_REQUESTS = False
 
-from version import __version__
+VERSION = "v6.07.20"
 
 _QT_EXEC = "exec_"   # overridden to "exec" for PyQt6 below
 
@@ -114,13 +114,10 @@ except ImportError:
         sys.exit(1)
 
 
-VERSION = "v%s" % __version__
-
-
 def _build_date():
-    """Release/build date, derived from version.py's mtime — set-version.bash
-    rewrites version.py on every release, so this tracks the last publish."""
-    target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "version.py")
+    """Release/build date, derived from this file's mtime — set-version.bash
+    rewrites the VERSION line on every release, so this tracks the last publish."""
+    target = os.path.abspath(__file__)
     try:
         return datetime.fromtimestamp(os.path.getmtime(target)).strftime("%d-%b-%Y")
     except OSError:
